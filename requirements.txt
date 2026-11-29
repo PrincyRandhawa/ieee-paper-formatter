@@ -1,4 +1,0 @@
-streamlit
-google-genai
-python-docx
-pymupdf
