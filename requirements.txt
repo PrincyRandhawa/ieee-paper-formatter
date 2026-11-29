@@ -1,0 +1,6 @@
+streamlit
+google-genai
+python-docx
+pymupdf
+pypandoc_binary
+pillow
