@@ -1,1 +1,0 @@
-# ieee-paper-formatter
