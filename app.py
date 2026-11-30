@@ -1,0 +1,2299 @@
+"""
+Free IEEE Paper Formatter
+-------------------------
+Upload an unformatted paper (.docx or .pdf) and get it back in IEEE conference format as
+LaTeX, Word and PDF, built on the official IEEE conference templates:
+
+  * LaTeX / PDF: IEEE-conference-template-062824 (IEEEtran.cls v1.8b)
+  * Word:        conference-template-letter.docx / conference-template-a4.docx
+
+Files that must sit next to this app.py in the GitHub repository:
+  app.py, requirements.txt, packages.txt, IEEEtran.cls,
+  ieee_template_letter.docx, ieee_template_a4.docx
+"""
+import copy
+import hashlib
+import io
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import docx
+import docx.text.paragraph
+import fitz  # PyMuPDF
+import pypandoc
+import streamlit as st
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from docx.shared import Emu, Inches, Pt
+from google import genai
+from google.genai import types
+from PIL import Image, ImageFilter, ImageStat
+
+APP_DIR = Path(__file__).resolve().parent
+WORD_TEMPLATES = {"letter": APP_DIR / "ieee_template_letter.docx", "a4": APP_DIR / "ieee_template_a4.docx"}
+IEEETRAN_CLS = APP_DIR / "IEEEtran.cls"
+IEEETRAN_BST = APP_DIR / "IEEEtran.bst"      # official IEEE BibTeX style (IEEEtranBST2, v1.12)
+IEEE_ABRV_BIB = APP_DIR / "IEEEabrv.bib"     # official IEEE journal-name abbreviations
+
+ROMAN = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII", "XIII", "XIV", "XV",
+         "XVI", "XVII", "XVIII", "XIX", "XX"]
+
+
+def roman(n):
+    return ROMAN[n - 1] if 0 < n <= len(ROMAN) else str(n)
+
+
+# =============================================================================================
+# 1. Gemini
+# =============================================================================================
+client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+
+MODELS = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3-flash-preview", "gemini-3.5-flash-lite",
+          "gemini-flash-latest", "gemini-2.5-flash"]
+FAST_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite"] + \
+              [m for m in MODELS if "lite" not in m]
+
+FAST = types.GenerateContentConfig(temperature=0.2, max_output_tokens=65536,
+                                   thinking_config=types.ThinkingConfig(thinking_budget=0))
+BEST = types.GenerateContentConfig(temperature=0.2, max_output_tokens=65536,
+                                   thinking_config=types.ThinkingConfig(thinking_budget=1024))
+
+
+@st.cache_resource
+def model_memory():
+    """Remembers which Gemini model worked, so later papers skip the ones that fail."""
+    return {"fast": None, "best": None}
+
+
+def ask_gemini(contents, show_progress=None, fast=True):
+    memory = model_memory()
+    mode = "fast" if fast else "best"
+    models = FAST_MODELS if fast else MODELS
+    order = [m for m in [memory[mode]] if m] + [m for m in models if m != memory[mode]]
+    settings = FAST if fast else BEST
+    last_error = None
+    for model in order:
+        for config in (settings, None):  # if a model rejects these settings, retry it plainly
+            try:
+                parts = []
+                for chunk in client.models.generate_content_stream(model=model, contents=contents, config=config):
+                    if chunk.text:
+                        parts.append(chunk.text)
+                        if show_progress:
+                            show_progress(sum(len(p) for p in parts))
+                text = "".join(parts)
+                if not text.strip():
+                    raise RuntimeError("Gemini returned an empty answer")
+                memory[mode] = model
+                return text
+            except Exception as e:
+                last_error = e
+                code = getattr(e, "code", None)
+                if code in (400, 401) and "API key" in str(e):
+                    st.error("Gemini rejected the API key. Check the GEMINI_API_KEY secret in Streamlit settings.")
+                    st.caption(f"Details: {e}")
+                    st.stop()
+                if code == 400 and config is not None:
+                    continue
+                break  # 403, 404, 429 or other: try the next model
+    if getattr(last_error, "code", None) == 429:
+        st.error("The free Gemini limit is used up for now. Please try again later.")
+    else:
+        st.error("None of the Gemini models worked. Check which models your key can use in Google AI Studio.")
+    st.caption(f"Details: {last_error}")
+    st.stop()
+
+
+# =============================================================================================
+# 2. The IEEE rules given to Gemini (taken from the official IEEE conference templates)
+# =============================================================================================
+PROMPT = r"""You are an expert IEEE conference paper formatter. Convert the paper below into ONE complete,
+compilable LaTeX file that follows the official IEEE conference template (IEEE-conference-template-062824,
+IEEEtran.cls) and the IEEE Editorial Style Manual.
+
+GOLDEN RULE: do not change the scientific content, data, numbers, results, claims or meaning. Fix format,
+structure, style and language mechanics only. Never invent authors, affiliations, emails, data, figures,
+tables, equations or references. Where required information is missing, put a LaTeX comment line
+"% MISSING: <what>" at that place and continue. Remove ALL template guidance text (e.g., "Conference Paper
+Title*", "dept. name of organization (of Aff.)", "email address or ORCID", "Identify applicable funding agency").
+
+=== 1. FILE STRUCTURE (copy this preamble exactly; add a package only if the paper truly needs it,
+    e.g., multirow, booktabs, algorithm, url) ===
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\begin{document}
+\bstctlcite{IEEEexample:BSTcontrol}
+\title{...}            (add \thanks{...} inside \title only for a funding note the paper actually has)
+\author{...}
+\maketitle
+\begin{abstract} ... \end{abstract}
+\begin{IEEEkeywords} ... \end{IEEEkeywords}
+\section{Introduction} ... body sections ...
+\section*{Acknowledgment} ... (ONLY if the paper has acknowledgment text; otherwise omit it entirely)
+\bibliographystyle{IEEEtran}
+\bibliography{IEEEabrv,refs}
+\end{document}
+(then the FORMAT REPORT and the BibTeX entries, see 12 and 13)
+Never use: \usepackage{geometry}, \fontsize, \small/\large for text, \vspace, \hspace, \setlength,
+\linespread, \newpage, \clearpage, \pagestyle, hyperref, titlesec, caption, subcaption, fancyhdr, color text,
+the eqnarray environment, or a thebibliography environment. IEEEtran sets all margins, column widths, line spaces and
+fonts - do not alter them.
+
+=== 2. TITLE ===
+- Title Case (capitalize major words; lowercase articles, short prepositions and conjunctions unless first).
+  In a title, if "that uses" can replace "using", capitalize "Using".
+- Concise and specific. No symbols, special characters, footnotes, citations or math in the title.
+- No subtitles (they are not captured by IEEE Xplore). Avoid abbreviations unless unavoidable.
+
+=== 3. AUTHORS AND AFFILIATIONS (exact template format) ===
+\author{\IEEEauthorblockN{Given-Name Surname}
+\IEEEauthorblockA{\textit{Department Name} \\
+\textit{Organization Name}\\
+City, Country \\
+email address or ORCID}
+\and
+\IEEEauthorblockN{...} ...}
+- One block per author, in the original order (left to right, then the next line); never group authors by
+  affiliation or list them in columns. The class is designed for up to six authors; keep all of them.
+- Full name as written; no titles (Dr., Prof.), no degrees, no ordinal prefixes ("1st").
+- Keep affiliations succinct: department, then organization (both italic), then "City, Country"
+  (city name, not a state code: "Pune, India", not "MH, India"), then email.
+- Missing department/organization/city/country/email: leave that line out and add % MISSING: <item> for <name>.
+
+=== 4. ABSTRACT AND INDEX TERMS ===
+- Abstract: one paragraph, 150-250 words, self-contained: problem, method, main results (key numbers), conclusion.
+  No symbols, special characters, footnotes, citations, equations or math. Define abbreviations or avoid them.
+- \begin{IEEEkeywords}: 4-6 terms, alphabetical order, separated by commas, first letter of the first term
+  capitalized, the rest lowercase except proper nouns and acronyms; no full stop at the end.
+
+=== 5. HEADINGS ===
+- Do not number heads yourself; IEEEtran numbers them. Level 1 \section{} (I., II. in small caps),
+  level 2 \subsection{} (A., B. italic), level 3 \subsubsection{} (1), 2) italic), level 4 \paragraph{}.
+- If there are not at least two subtopics, do not introduce subheads. Never skip a level.
+- Component heads: \section*{Acknowledgment} (American spelling, singular). References come from
+  \bibliography (IEEEtran.bst prints the References heading; do not add one).
+- Do not use abbreviations in heads unless unavoidable.
+- Order (keep the author's own section names when they fit; never invent missing content):
+  Introduction; Related Work (Literature Review); Methodology (Proposed Method / Research Design / System Model);
+  Results and Discussion; Conclusion (and Future Work); Acknowledgment; References.
+- Put every section label right after its \section: \section{Related Work}\label{sec:related}.
+
+=== 6. INTRODUCTION, LITERATURE REVIEW, METHODOLOGY ===
+- Introduction: background, problem, gap, contributions (keep an itemize list if the authors list them),
+  and a closing paragraph on the paper organization ("Section~\ref{sec:related} reviews ...").
+- Literature review: every statement about other work carries a citation \cite{}. No new works or claims.
+- Methodology holds ALL method material: architecture, models, algorithms, equations of the method, setups.
+  If method material (e.g., "Goal-Based Architecture", "Proposed Model", "System Architecture") appears inside
+  Results, MOVE it to the Methodology section unchanged and note it in the FORMAT REPORT.
+- Keep every technical step, parameter and setting. Flag vague steps with % CHECK: unclear step.
+
+=== 7. RESULTS AND DISCUSSION ===
+- Its own numbered section \section{Results and Discussion} after Methodology and before Conclusion
+  (or two sections "Results" then "Discussion" if the paper has both).
+- Subsections where the content exists: Experimental Setup; Results; Comparison with Existing Methods;
+  Discussion; Limitations. Results found elsewhere move here unchanged.
+- Every number, unit, table and figure exactly as given; never round, recompute or invent.
+- Introduce each figure/table in the text before it appears and state what it shows (trend, best/worst, key
+  numbers). Define metrics at first use. Cite compared methods.
+- Past tense for what was done/observed; present tense for what figures show and for interpretation.
+
+=== 8. WRITING STYLE (from the IEEE template) ===
+- American English ("optimized", "behavior", "acknowledgment"). Define abbreviations and acronyms the first
+  time they are used in the text, even after defining them in the abstract (IEEE, SI, ac, dc, rms need none).
+- SI units preferred; do not mix SI and CGS; do not mix spelled units and abbreviations; spell out units in
+  text ("a few henries"); a zero before decimal points ("0.25"); "cm\textsuperscript{3}", not "cc".
+- "data" is plural; "et al." has no period after "et"; "i.e." = "that is", "e.g." = "for example";
+  "inset" not "insert"; "alternatively" not "alternately"; no "essentially" for "approximately";
+  "non" joined to its word without a hyphen; affect/effect, complement/compliment, discreet/discrete,
+  principal/principle, imply/infer used correctly. Constants like $\mu_{0}$ use a zero subscript.
+- Quotation marks: periods and commas inside quotes only for a complete thought or name; punctuation outside
+  quotes used for highlighting; parenthetical phrase at sentence end punctuated outside the parenthesis.
+- Footnotes: avoid; never in the abstract or references.
+
+=== 9. EQUATIONS (IEEE template rules) ===
+- Number ALL displayed equations consecutively: \begin{equation} ... \label{eq:name} \end{equation}
+  (never \[ \], $$ $$, equation* or eqnarray). Multi-line: align (one number per line) or IEEEeqnarray.
+  Never number by section, never (2.1).
+- Make equations compact: use the solidus ( / ), the exp function, or appropriate exponents.
+- Italicize Roman symbols for quantities and variables (math mode does this); vectors/matrices \mathbf{};
+  functions upright (\sin, \log, \exp, \max); multi-letter names and label subscripts upright with
+  \mathrm{} or \text{} (x_{\mathrm{max}}, \mathrm{SNR}); units upright with a thin space.
+- Use a long dash (true minus in math mode) for a minus sign, never a hyphen.
+- Punctuate equations with commas or periods when they are part of a sentence (inside the equation).
+- Define every symbol before or immediately after the equation, as ONE running sentence:
+  "where $x$ is ..., $y$ is ..., and $z$ is ..." - never a bulleted or itemized list of definitions, and no
+  colon before an equation unless grammar needs one. A defining relation (e.g., "U = aX + bY") is itself a
+  numbered display equation, never a bullet item.
+- Cite equations with \eqref{eq:name} (prints "(1)"), NOT "Eq.~\eqref{}" or "equation \eqref{}", except at
+  the beginning of a sentence: "Equation \eqref{eq:name} is ...". Never type equation numbers by hand.
+- Use the same symbol for the same quantity throughout.
+- Rebuild every equation exactly. If PDF extraction garbled one, reconstruct it only when the meaning is
+  certain and add % CHECK: equation reconstructed above it; otherwise % MISSING: equation.
+
+=== 10. FIGURES (IEEE template rules) ===
+The figure images are attached in order and saved as: FIGLIST.
+- Each figure:
+  \begin{figure}[!t]
+  \centering
+  \includegraphics[width=\columnwidth]{FILENAME}
+  \caption{Caption text.}
+  \label{fig:name}
+  \end{figure}
+  A large figure may span both columns: figure* with width=\textwidth.
+- \label always AFTER \caption. Captions BELOW figures, sentence case, ending with a full stop; the class prints
+  "Fig. 1." - never type it. Rewrite the author's caption in this style; if a figure has no caption, look at
+  the image and write a short accurate one.
+- Insert figures after they are cited in the text; place each right after the paragraph that first cites it
+  (they float to the top or bottom of a column). Number them in the order first cited.
+- Cite as "Fig.~\ref{fig:name}" - even at the beginning of a sentence. Never "Figure 2", "below figure".
+  Delete old caption lines and old "Figure N:" text from the body. If a figure is never mentioned, add
+  "as shown in Fig.~\ref{fig:name}" to the paragraph it fits best and note it in the FORMAT REPORT.
+- Axis labels: words, not symbols; units in parentheses, e.g., "Magnetization (A/m)", "Temperature (K)".
+
+=== 11. TABLES (IEEE template rules) ===
+  \begin{table}[!t]
+  \caption{Table Title in Title Case}
+  \label{tab:name}
+  \centering
+  \begin{tabular}{|l|c|c|}
+  \hline
+  \textbf{Head} & \textbf{Head} & \textbf{Head} \\
+  \hline
+  copy & copy & copy \\
+  \hline
+  \end{tabular}
+  \end{table}
+- Table heads (captions) ABOVE tables, Title Case, no full stop; the class prints "TABLE I" (Roman numerals).
+- Column heads bold; sub-heads bold italic; \multicolumn/\cline as needed; table footnotes use superscript
+  letters ($^{\mathrm{a}}$) with the note in a last \multicolumn row.
+- Number tables in the order first cited; cite as "Table~\ref{tab:name}" BEFORE the table appears.
+- Keep every value exactly as given; units in column heads in parentheses.
+- Wide tables are fine: the formatter automatically sets their width, spans both columns, or uses a landscape
+  page. Just keep the full content.
+
+=== 12. CITATIONS AND REFERENCES (IEEE template + official IEEEtran.bst) ===
+- Number citations consecutively within brackets with \cite{refN}; numbered in order of FIRST citation.
+  The sentence punctuation follows the bracket ("... as shown in [3].").
+- Refer simply to the number: "in [3]" - not "Ref. [3]" or "reference [3]" except at the start of a sentence
+  ("Reference [3] was the first ..."). Multiple: \cite{ref2,ref3,ref4}. No author-year style.
+- The reference list is produced by the official IEEE BibTeX style IEEEtran.bst. Therefore:
+  * Right after \begin{document} put:  \bstctlcite{IEEEexample:BSTcontrol}
+  * Where the references go (after the Acknowledgment) put:
+      \bibliographystyle{IEEEtran}
+      \bibliography{IEEEabrv,refs}
+  * Do NOT write a thebibliography environment.
+  * After \end{document} (and after the FORMAT REPORT), write every reference as a BibTeX entry between the
+    lines "% BIBTEX BEGIN" and "% BIBTEX END", one entry per reference, keys refN matching the \cite keys.
+- BibTeX entry rules (IEEEtran_bst_HOWTO):
+  * Types: @article (journal), @inproceedings (conference paper), @book, @incollection (book chapter),
+    @phdthesis, @mastersthesis, @techreport, @patent, @standard, @manual, @electronic (web page),
+    @misc (arXiv preprints, code, data sets, anything else).
+  * author = "Given-Name Surname and Given-Name Surname and ..." - ALL authors, full names if known, separated by
+    " and ". Never write "et al." or "and others" yourself (unless the source gives no more names); IEEEtran.bst
+    applies the template rule automatically (all names unless six or more, then "A. Author et al.").
+  * title = "Title in the original capitalization" - protect acronyms and proper nouns with braces:
+    "Self-reflection in {LLM} agents". IEEEtran.bst sets the IEEE quotation style.
+  * journal: for IEEE journals use the IEEEabrv.bib macro WITHOUT quotes if you are certain of it
+    (e.g., journal = IEEE_J_PAMI, IEEE_J_SP, IEEE_J_COM, IEEE_J_IT, IEEE_J_AC, IEEE_J_NN, IEEE_J_IP);
+    otherwise the IEEE-abbreviated name in quotes (journal = "IEEE Access", journal = "Phil. Trans. Roy. Soc.
+    London").
+  * booktitle = "Proc. {IEEE} Int. Conf. ..." (abbreviated as IEEE does); address = "City, Country".
+  * volume, number, pages = "529--551", month = jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec (no quotes),
+    year = "2020"; doi = "..." when known.
+  * Accepted but not published: note = "in press" (year may be omitted). Submitted: note = "unpublished".
+  * arXiv: @misc{refN, author = "...", title = "...", howpublished = "arXiv:1312.6114", year = "2013",
+    url = "https://arxiv.org/abs/1312.6114"}
+  * Code/GitHub: @misc{..., howpublished = "GitHub repository", year = "...", url = "https://github.com/..."}
+  * Data set: @misc{..., title = "...", howpublished = "Publisher", month = aug, year = "2013",
+    note = "DOI: 10.3886/ICPSR30122.v2"}
+  * Web page: @electronic{..., author = "...", title = "...", organization = "Site", url = "...",
+    urldate = "2026-11-30"} (use the accessed date the paper gives).
+  * Keep every detail the paper gives; never invent volumes, pages, DOIs or URLs. Missing details: put
+    note = "MISSING: <what>" in that entry.
+- Every reference must be cited at least once in the text. If one is never cited, add the \cite to the sentence
+  where its topic is discussed; if none fits, keep the entry and list it in the FORMAT REPORT. Never invent or
+  delete references.
+
+=== 13. FINAL REPORT ===
+After \end{document}, add a comment block "% FORMAT REPORT:" listing every change a reviewer should check:
+moved sections, citations added, captions written, abstract length adjusted, and all MISSING items.
+
+Return ONLY the LaTeX code, followed by the FORMAT REPORT and the BibTeX block.
+
+PAPER:
+"""
+
+
+# =============================================================================================
+# 3. Reading the uploaded paper
+# =============================================================================================
+STRICT_TO_NORMAL = [
+    ("http://purl.oclc.org/ooxml/officeDocument/relationships",
+     "http://schemas.openxmlformats.org/officeDocument/2006/relationships"),
+    ("http://purl.oclc.org/ooxml/officeDocument/math", "http://schemas.openxmlformats.org/officeDocument/2006/math"),
+    ("http://purl.oclc.org/ooxml/wordprocessingml/main", "http://schemas.openxmlformats.org/wordprocessingml/2006/main"),
+    ("http://purl.oclc.org/ooxml/drawingml/wordprocessingDrawing",
+     "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"),
+    ("http://purl.oclc.org/ooxml/drawingml/main", "http://schemas.openxmlformats.org/drawingml/2006/main"),
+    ("http://purl.oclc.org/ooxml/drawingml/picture", "http://schemas.openxmlformats.org/drawingml/2006/picture"),
+    ("http://purl.oclc.org/ooxml/drawingml/chart", "http://schemas.openxmlformats.org/drawingml/2006/chart"),
+    ("http://purl.oclc.org/ooxml/officeDocument/sharedTypes",
+     "http://schemas.openxmlformats.org/officeDocument/2006/sharedTypes"),
+    ("http://purl.oclc.org/ooxml/officeDocument/customProperties",
+     "http://schemas.openxmlformats.org/officeDocument/2006/custom-properties"),
+    ("http://purl.oclc.org/ooxml/officeDocument/extendedProperties",
+     "http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"),
+    ("http://purl.oclc.org/ooxml/officeDocument/docPropsVTypes",
+     "http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"),
+]
+
+
+def strict_values_to_transitional(xml):
+    """Strict Word files store sizes as '8pt' and alignment as start/end; normal Word files use
+    twentieths of a point and left/right. Convert so every Word version opens the result."""
+    xml = re.sub(r'(w:[A-Za-z]+)="(-?\d+(?:\.\d+)?)pt"',
+                 lambda m: f'{m.group(1)}="{int(round(float(m.group(2)) * 20))}"', xml)
+    xml = re.sub(r'(<w:(?:jc|tab|lvlJc|tblJc)\b[^>]*w:val=")start"', r'\1left"', xml)
+    xml = re.sub(r'(<w:(?:jc|tab|lvlJc|tblJc)\b[^>]*w:val=")end"', r'\1right"', xml)
+    xml = re.sub(r'(<w:(?:ind|tblInd)\b[^>]*?)\bw:start(Chars)?=', r'\1w:left\2=', xml)
+    xml = re.sub(r'(<w:(?:ind|tblInd)\b[^>]*?)\bw:end(Chars)?=', r'\1w:right\2=', xml)
+    # cell margins and borders use <w:start>/<w:end>; numbering's "start at" value (<w:start w:val="1"/>) must stay
+    xml = re.sub(r'<w:start(?=\s[^>]*w:(?:w|sz|type|space|color)=)', '<w:left', xml)
+    xml = re.sub(r'<w:end(?=\s[^>]*w:(?:w|sz|type|space|color)=)', '<w:right', xml)
+    return xml
+
+
+def normalize_docx(data):
+    """Convert a 'Strict Open XML' Word file (IEEE's own templates use it) into a normal one."""
+    src = zipfile.ZipFile(io.BytesIO(data))
+    if not any(b"purl.oclc.org/ooxml" in src.read(n) for n in src.namelist() if n.endswith((".rels", ".xml"))):
+        return data
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        for item in src.infolist():
+            part = src.read(item.filename)
+            if item.filename.endswith((".xml", ".rels")):
+                for old, new in STRICT_TO_NORMAL:
+                    part = part.replace(old.encode(), new.encode())
+                part = part.replace(b' w:conformance="strict"', b"")
+                if item.filename.startswith("word/") and item.filename.endswith(".xml"):
+                    part = strict_values_to_transitional(part.decode("utf8")).encode("utf8")
+            z.writestr(item, part)
+    return out.getvalue()
+
+
+def docx_images_in_order(z):
+    """Figures from a .docx zip, in the order they appear in the document."""
+    try:
+        doc = z.read("word/document.xml").decode("utf8", "ignore")
+        rels = z.read("word/_rels/document.xml.rels").decode("utf8", "ignore")
+    except KeyError:
+        return []
+    targets = {}
+    for rel in re.findall(r"<Relationship\b[^>]*>", rels):
+        rid = re.search(r'Id="([^"]+)"', rel)
+        tgt = re.search(r'Target="([^"]+)"', rel)
+        if rid and tgt and "media/" in tgt.group(1):
+            targets[rid.group(1)] = "word/" + tgt.group(1).lstrip("/").replace("word/", "", 1)
+    images, seen = [], set()
+    for rid in re.findall(r'r:(?:embed|id)="([^"]+)"', doc):
+        path = targets.get(rid)
+        if path and path not in seen:
+            seen.add(path)
+            try:
+                images.append((z.read(path), path.rsplit(".", 1)[-1].lower()))
+            except KeyError:
+                pass
+    return images
+
+
+def read_docx(data):
+    try:
+        data = normalize_docx(data)
+        z = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile:
+        st.error("This file is not a real .docx Word document (it may be an old .doc file renamed to .docx). "
+                 "Open it in Word, choose File > Save As > Word Document (.docx), and upload it again, "
+                 "or upload a PDF instead.")
+        st.stop()
+    images = docx_images_in_order(z)
+    text = None
+    try:  # Pandoc keeps Word equation-editor equations as LaTeX math, plus tables and headings
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "paper.docx")
+            with open(src, "wb") as f:
+                f.write(data)
+            text = pypandoc.convert_file(src, "latex", extra_args=["--wrap=none"])
+    except Exception:
+        text = None
+    if text and text.strip():
+        return text, images
+    try:
+        d = docx.Document(io.BytesIO(data))
+        text = "\n".join(p.text for p in d.paragraphs)
+        for t in d.tables:
+            text += "\n[TABLE]\n" + "\n".join(" | ".join(c.text for c in row.cells) for row in t.rows)
+    except Exception:
+        doc = z.read("word/document.xml").decode("utf8", "ignore")
+        text = "\n".join("".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", p))
+                         for p in re.findall(r"<w:p[ >].*?</w:p>", doc, re.S))
+    return text, images
+
+
+def read_pdf(data):
+    pdf = fitz.open(stream=data, filetype="pdf")
+    text = "\n".join(page.get_text() for page in pdf)
+    images = []
+    for page in pdf:
+        for img in page.get_images(full=True):
+            info = pdf.extract_image(img[0])
+            images.append((info["image"], info["ext"].lower()))
+    return text, images
+
+
+# =============================================================================================
+# 4. Figures: sharpen blurry ones, enlarge small ones, light copies for Gemini
+# =============================================================================================
+MIME = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg"}
+TARGET_PX = 1050      # 3.5 in column width at IEEE's 300 dpi
+BLUR_SCORE = 1000     # below this edge score a figure looks blurry
+
+
+def open_rgb(data):
+    img = Image.open(io.BytesIO(data))
+    img.load()
+    if img.mode in ("RGBA", "LA", "P"):
+        img = img.convert("RGBA")
+        white = Image.new("RGB", img.size, "white")
+        white.paste(img, mask=img.split()[-1])
+        return white
+    return img.convert("RGB")
+
+
+def enhance_figure(data, ext, number):
+    """Return (bytes, ext, note). Upscales low-resolution figures and sharpens blurry ones."""
+    try:
+        img = open_rgb(data)
+    except Exception:
+        return data, ext, None
+    w, h = img.size
+    score = ImageStat.Stat(img.convert("L").filter(ImageFilter.FIND_EDGES)).var[0]
+    notes = []
+    if w < TARGET_PX:
+        scale = TARGET_PX / w
+        img = img.resize((TARGET_PX, round(h * scale)), Image.LANCZOS)
+        notes.append(f"was only {w} px wide (IEEE needs about {TARGET_PX} px for 300 dpi), so it was enlarged")
+        if scale > 3:
+            notes.append("it was enlarged a lot, so please replace it with the original high-resolution file")
+    if notes or score < BLUR_SCORE:
+        img = img.filter(ImageFilter.UnsharpMask(radius=2, percent=130, threshold=3))
+        if score < BLUR_SCORE:
+            notes.append("it looked blurry, so it was sharpened")
+    if not notes:
+        return data, ext, None
+    out = io.BytesIO()
+    if ext == "png":
+        img.save(out, "PNG", dpi=(300, 300), optimize=True)
+    else:
+        img.save(out, "JPEG", quality=95, dpi=(300, 300))
+        ext = "jpg"
+    return out.getvalue(), ext, f"Fig. {number}: " + "; ".join(notes) + "."
+
+
+def small_copy(data):
+    """A light copy for Gemini (it only needs to see the figure to write captions)."""
+    try:
+        img = open_rgb(data)
+        img.thumbnail((1024, 1024))
+        out = io.BytesIO()
+        img.save(out, "JPEG", quality=80)
+        return out.getvalue()
+    except Exception:
+        return data
+
+
+# =============================================================================================
+# 5. LaTeX helpers
+# =============================================================================================
+def find_group(text, start):
+    """Return (content, end) of the {...} group starting at text[start] == '{'."""
+    depth = 0
+    for i in range(start, len(text)):
+        if text[i] == "{" and (i == 0 or text[i - 1] != "\\"):
+            depth += 1
+        elif text[i] == "}" and (i == 0 or text[i - 1] != "\\"):
+            depth -= 1
+            if depth == 0:
+                return text[start + 1:i], i + 1
+    return text[start + 1:], len(text)
+
+
+def replace_command(text, command, func):
+    """Replace every \\command{arg} with func(arg), handling nested braces."""
+    out, pos = [], 0
+    token = "\\" + command + "{"
+    while True:
+        i = text.find(token, pos)
+        if i < 0:
+            out.append(text[pos:])
+            return "".join(out)
+        arg, end = find_group(text, i + len(token) - 1)
+        out.append(text[pos:i])
+        out.append(func(arg))
+        pos = end
+
+
+def split_doc(latex):
+    """(preamble, body between \\begin{document} and \\end{document}, tail after it)."""
+    a = latex.find("\\begin{document}")
+    b = latex.rfind("\\end{document}")
+    if a < 0:
+        return "", latex, ""
+    if b < 0:
+        b = len(latex)
+    return latex[:a], latex[a + len("\\begin{document}"):b], latex[b + len("\\end{document}"):]
+
+
+def join_doc(pre, body, tail):
+    return pre + "\\begin{document}" + body + "\\end{document}" + tail
+
+
+# =============================================================================================
+# 6. Fixing Gemini's LaTeX so it matches the official template exactly
+# =============================================================================================
+TEMPLATE_PACKAGES = ["cite", "amsmath", "amssymb", "amsfonts", "algorithmic", "graphicx", "textcomp", "xcolor"]
+ALLOWED_PACKAGES = {"multirow", "booktabs", "algorithm", "array", "url", "bm", "siunitx", "makecell",
+                    "tabularx", "subfig", "balance", "adjustbox", "rotating", "mathtools", "upgreek"}
+
+
+def clean_output(answer):
+    """Remove code fences and anything around the LaTeX document."""
+    t = answer.replace("```latex", "").replace("```tex", "").replace("```", "")
+    start = t.find("\\documentclass")
+    if start > 0:
+        t = t[start:]
+    return t.strip() + "\n"
+
+
+def enforce_preamble(latex, paper):
+    """Use the official template preamble; keep only safe extra packages and the author's own macros."""
+    pre, body, tail = split_doc(latex)
+    keep, extra = [], []
+    lines = pre.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        s = line.strip()
+        i += 1
+        if not s or s.startswith("%") or s.startswith("\\documentclass") or s.startswith("\\IEEEoverride"):
+            continue
+        m = re.match(r"\\usepackage(\[[^\]]*\])?\{([^}]*)\}", s)
+        if m:
+            for pkg in [p.strip() for p in m.group(2).split(",")]:
+                if pkg in ALLOWED_PACKAGES and pkg not in extra:
+                    extra.append(pkg)
+            continue
+        if re.match(r"\\(newcommand|renewcommand|DeclareMathOperator|providecommand|def\\|newtheorem)", s):
+            block = [line]  # a definition can run over several lines: keep it whole (balanced braces)
+            depth = s.count("{") - s.count("}")
+            while depth > 0 and i < len(lines):
+                block.append(lines[i])
+                depth += lines[i].count("{") - lines[i].count("}")
+                i += 1
+            keep.append("\n".join(block))
+    option = "conference,a4paper" if paper == "a4" else "conference"
+    head = [f"\\documentclass[{option}]{{IEEEtran}}", "\\IEEEoverridecommandlockouts",
+            "% Template version as of 6/27/2024 (IEEE-conference-template-062824)",
+            "\\usepackage{cite}", "\\usepackage{amsmath,amssymb,amsfonts}", "\\usepackage{algorithmic}",
+            "\\usepackage{graphicx}", "\\usepackage{textcomp}", "\\usepackage{xcolor}"]
+    head += [f"\\usepackage{{{p}}}" for p in extra]
+    head += keep
+    # layout commands are never allowed in the body either
+    body = re.sub(r"\\(newpage|clearpage|pagestyle\{[^}]*\}|thispagestyle\{[^}]*\})", "", body)
+    return join_doc("\n".join(head) + "\n", body, tail)
+
+
+def add_package(latex, pkg):
+    pre, body, tail = split_doc(latex)
+    if re.search(r"\\usepackage(\[[^\]]*\])?\{[^}]*\b" + re.escape(pkg) + r"\b", pre):
+        return latex
+    return join_doc(pre + f"\\usepackage{{{pkg}}}\n", body, tail)
+
+
+def remove_template_text(latex):
+    """Drop leftover guidance text from the IEEE template, if Gemini copied any."""
+    pre, body, tail = split_doc(latex)
+    body = re.sub(r"\{\\footnotesize\s*\\textsuperscript\{\*\}Note:.*?\}", "", body, flags=re.S)
+    body = re.sub(r"\\thanks\{Identify applicable funding agency here\.[^}]*\}", "", body)
+    body = re.sub(r"\\color\{red\}.*?(?=\\end\{document\}|$)", "", body, flags=re.S)
+    return join_doc(pre, body, tail)
+
+
+def remove_empty_sections(latex):
+    """An unnumbered section with no text (e.g., an empty Acknowledgment) is removed."""
+    pre, body, tail = split_doc(latex)
+    body = re.sub(r"\\section\*\{[^}]*\}\s*(?=\\section|\\begin\{thebibliography\}|\\bibliography|%\s*References formatted|$)",
+                  "", body)
+    return join_doc(pre, body, tail)
+
+
+def join_definitions(items):
+    items = [re.sub(r"[.;,]\s*$", "", i.strip()) for i in items if i.strip()]
+    items = [i[0].lower() + i[1:] if i and i[0].isupper() and not i[:2].isupper() else i for i in items]
+    if not items:
+        return ""
+    if len(items) == 1:
+        return items[0]
+    return ", ".join(items[:-1]) + ", and " + items[-1]
+
+
+def fix_where_lists(latex):
+    """IEEE defines symbols in one running sentence ("where x is ..., and y is ..."), never as bullets.
+    A bullet that is itself an equation ("U = ...") becomes a numbered display equation."""
+    count = [0]
+
+    def repl(m):
+        lead, items_src = m.group(1), m.group(2)
+        items = [i for i in re.split(r"\\item\b", items_src)[1:]]
+        eq_items, defs = [], []
+        for it in items:
+            s = it.strip()
+            if re.fullmatch(r"\$[^$]*[=<>\\][^$]*\$\s*[.,;]?", s) and re.search(r"=|\\leq|\\geq|<|>", s):
+                eq_items.append(s.strip(" .,;").strip("$"))
+            else:
+                defs.append(s)
+        count[0] += 1
+        lead = lead.rstrip().rstrip(":").rstrip()
+        out = ""
+        if eq_items:
+            if re.fullmatch(r"where", lead.strip(), re.I):
+                lead = "where"
+            out += lead + "\n"
+            for k, e in enumerate(eq_items):
+                punct = "," if (defs or k < len(eq_items) - 1) else "."
+                out += "\\begin{equation}\n" + e + punct + "\n\\end{equation}\n"
+            if defs:
+                out += "where " + join_definitions(defs) + ".\n"
+        else:
+            if re.search(r"where\s*$", lead, re.I):
+                out += lead + " " + join_definitions(defs) + ".\n"
+            else:
+                out += lead + " " + join_definitions(defs) + ".\n"
+        return out
+
+    pre, body, tail = split_doc(latex)
+    body = re.sub(r"((?:^|\n)[^\n]*?\bwhere\b[^\n]{0,120}?):\s*\n\s*\\begin\{itemize\}(.*?)\\end\{itemize\}",
+                  repl, body, flags=re.S | re.I)
+    return join_doc(pre, body, tail), count[0]
+
+
+def fix_equations(latex):
+    """IEEE numbers every displayed equation. Unnumbered displays become numbered; an align block whose
+    lines are separate equations becomes one equation per line (so PDF and Word numbers match)."""
+    pre, body, tail = split_doc(latex)
+    changed = [0]
+
+    def numbered(inner):
+        changed[0] += 1
+        return "\\begin{equation}\n" + inner.strip() + "\n\\end{equation}"
+    body = re.sub(r"\\\[(.*?)\\\]", lambda m: numbered(m.group(1)), body, flags=re.S)
+    body = re.sub(r"\$\$(.*?)\$\$", lambda m: numbered(m.group(1)), body, flags=re.S)
+    body = re.sub(r"\\begin\{equation\*\}(.*?)\\end\{equation\*\}", lambda m: numbered(m.group(1)), body, flags=re.S)
+    body = re.sub(r"\\begin\{eqnarray\*?\}", r"\\begin{align}", body)
+    body = re.sub(r"\\end\{eqnarray\*?\}", r"\\end{align}", body)
+
+    def split_align(m):
+        inner = m.group(2)
+        if "\\nonumber" in inner or "\\notag" in inner or "\\begin{" in inner:
+            return "\\begin{align}" + inner + "\\end{align}"
+        lines = [l for l in re.split(r"\\\\(?:\[[^\]]*\])?", inner) if l.strip()]
+        if m.group(1) == "*":
+            changed[0] += 1
+        return "\n".join("\\begin{equation}\n" + l.replace("&", "").strip() + "\n\\end{equation}" for l in lines)
+    body = re.sub(r"\\begin\{align(\*?)\}(.*?)\\end\{align\*?\}", split_align, body, flags=re.S)
+    return join_doc(pre, body, tail), changed[0]
+
+
+def labels_of(body, env_pattern):
+    out = []
+    for m in re.finditer(r"\\begin\{(" + env_pattern + r")\}(.*?)\\end\{\1\}", body, re.S):
+        out += re.findall(r"\\label\{([^}]*)\}", m.group(2))
+    return out
+
+
+def fix_cross_references(latex):
+    """IEEE: equations cited as (1) via \\eqref, "Equation (1)" only at a sentence start;
+    figures always "Fig. 1"; tables "Table I"."""
+    pre, body, tail = split_doc(latex)
+    for lab in labels_of(body, "equation|align"):
+        L = re.escape(lab)
+        ref = r"\\(?:eq)?ref\{" + L + r"\}"
+        # "Eq. (1)", "Eq.~\eqref{}", "equation (1)" ...
+        body = re.sub(r"(^|[.!?]\s+|\n\s*)(?:Eqs?\.|Eqn\.|Equation|equation)\s*~?\s*\(?\s*" + ref + r"(?:\s*\))?",
+                      lambda m: m.group(1) + "EQSTARTMARK\\eqref{" + lab + "}", body)
+        body = re.sub(r"(?:Eqs?\.|Eqn\.|Equation|equation)\s*~?\s*\(?\s*" + ref + r"(?:\s*\))?",
+                      lambda m: "\\eqref{" + lab + "}", body)
+        body = re.sub(r"\(\s*\\ref\{" + L + r"\}\s*\)", lambda m: "\\eqref{" + lab + "}", body)
+        body = re.sub(r"(?<!eq)\\ref\{" + L + r"\}", lambda m: "\\eqref{" + lab + "}", body)
+    body = body.replace("EQSTARTMARK", "Equation ")
+    for lab in labels_of(body, r"figure\*?"):
+        body = re.sub(r"\b(?:Figure|figure|Fig|fig\.?)\s*~?\s*\\ref\{" + re.escape(lab) + r"\}",
+                      "Fig.~\\\\ref{" + lab + "}", body)
+    return join_doc(pre, body, tail)
+
+
+def fix_references(latex):
+    """Reference list in order of first citation; ", et al." -> " et al."."""
+    pre, body, tail = split_doc(latex)
+    m = re.search(r"(\\begin\{thebibliography\}\{[^}]*\})(.*?)(\\end\{thebibliography\})", body, re.S)
+    if not m:
+        return latex
+    items_src = m.group(2).replace(", et al.", " et al.").replace(",et al.", " et al.")
+    parts = re.split(r"(?=\\bibitem)", items_src)
+    head, items = parts[0], [p for p in parts[1:] if p.strip()]
+
+    def key_of(it):
+        k = re.match(r"\\bibitem(?:\[[^\]]*\])?\{([^}]*)\}", it)
+        return k.group(1).strip() if k else ""
+    order = []
+    for group in re.findall(r"\\cite\{([^}]*)\}", body[:m.start()]):
+        for k in group.split(","):
+            k = k.strip()
+            if k and k not in order:
+                order.append(k)
+    rank = {k: i for i, k in enumerate(order)}
+    items.sort(key=lambda it: rank.get(key_of(it), len(order)))
+    items = [it.rstrip() + "\n" for it in items]
+    body = body[:m.start()] + m.group(1) + head + "".join(items) + m.group(3) + body[m.end():]
+    return join_doc(pre, body, tail)
+
+
+# ---------- Tables: the template style, sized to fit ----------
+COL_CHARS = 66     # about how many 8 pt characters fit across one IEEE column (3.5 in)
+PAGE_CHARS = 136   # across both columns (7.16 in)
+WRAP_CHARS = 22    # a wrapped text column needs at least about this many characters
+NUMERIC = re.compile(r"^[\s\d.,%±+\-–—()/:x×eE~$\\]*$")
+
+
+def tabular_cells(tabular):
+    m = re.search(r"\\begin\{tabular\}\{((?:[^{}]|\{[^{}]*\})*)\}", tabular)
+    if not m:
+        return None
+    body = tabular[m.end():tabular.rfind("\\end{tabular}")]
+    clean = re.sub(r"\\(hline|toprule|midrule|bottomrule)|\\cline\{[^}]*\}", "", body)
+    rows = [r for r in re.split(r"\\\\(?:\[[^\]]*\])?", clean) if r.strip()]
+    cells = []
+    for r in rows:
+        row = []
+        for c in r.split("&"):
+            span = re.match(r"\s*\\multicolumn\{(\d+)\}", c)
+            text = re.sub(r"\\multicolumn\{\d+\}\{[^}]*\}", "", c)
+            text = re.sub(r"\\[a-zA-Z]+\*?|[{}$\\]", "", text.replace("---", "-").replace("--", "-")).strip()
+            if span and int(span.group(1)) > 1:  # a cell spanning columns does not set one column's width
+                row += [""] * int(span.group(1))
+            else:
+                row.append(text)
+        cells.append(row)
+    kinds = re.findall(r"[lcrX]|[pmb]\{[^}]*\}", re.sub(r"[@!<>]\{[^}]*\}|\|", "", m.group(1)))
+    ncols = max([len(kinds)] + [len(r) for r in cells])
+    return m, kinds, cells, ncols
+
+
+def column_profile(cells, ncols):
+    widest, texty = [0] * ncols, [False] * ncols
+    for r in cells:
+        for i, c in enumerate(r[:ncols]):
+            widest[i] = max(widest[i], len(c))
+            if c and not NUMERIC.match(c) and len(c) > 12:
+                texty[i] = True
+    return widest, texty
+
+
+CHAR_PT = 4.0        # average width of an 8 pt Times character
+CELL_PAD_PT = 12.0   # \tabcolsep on both sides of a column
+WIDTH_PT = {"column": 252.0, "page": 516.0, "landscape": 660.0}  # IEEEtran conference text block
+
+
+def column_needs(cells, ncols):
+    """Per column: (natural width, smallest sensible width when wrapping), in characters."""
+    natural, smallest = [1] * ncols, [1] * ncols
+    widest, texty = column_profile(cells[1:] or cells, ncols)  # a long header does not make numbers "text"
+    for ri, row in enumerate(cells):
+        for i, c in enumerate(row[:ncols]):
+            factor = 1.12 if ri == 0 else 1.0  # bold header text is wider
+            natural[i] = max(natural[i], len(c) * factor)
+            longest_word = max([len(w) for w in c.split()] or [0]) * factor
+            smallest[i] = max(smallest[i], longest_word)
+    for i in range(ncols):
+        if texty[i]:
+            smallest[i] = max(smallest[i], min(natural[i], WRAP_CHARS))
+        else:  # numbers never wrap; only their header may
+            body = max([len(r[i]) for r in cells[1:] if i < len(r)] or [0])
+            smallest[i] = max(smallest[i], body)
+    return natural, smallest
+
+
+def fits(widths, ncols, width_pt):
+    return sum(w * CHAR_PT for w in widths) + CELL_PAD_PT * ncols <= width_pt
+
+
+def wrapped_spec(cells, ncols, width_pt):
+    """p{} columns that share the width, so long cells wrap instead of the table shrinking:
+    every table keeps IEEE's 8 pt text."""
+    natural, smallest = column_needs(cells, ncols)
+    widest, texty = column_profile(cells[1:] or cells, ncols)
+    avail = width_pt - CELL_PAD_PT * ncols - 0.4 * (ncols + 1) - 3  # padding, rule widths, a little slack
+    w = [s * CHAR_PT for s in smallest]
+    extra = avail - sum(w)
+    want = [max(0.0, (natural[i] - smallest[i]) * CHAR_PT) for i in range(ncols)]
+    if extra > 0 and sum(want) > 0:
+        for i in range(ncols):
+            w[i] += min(want[i], extra * want[i] / sum(want))
+    spec = []
+    for i in range(ncols):
+        align = "\\raggedright" if texty[i] else "\\centering"
+        spec.append(">{" + align + "\\arraybackslash}p{" + f"{w[i]:.1f}pt" + "}")
+    return "|" + "|".join(spec) + "|"
+
+
+def plain_spec(kinds, ncols):
+    spec = [k if k in "lcr" else ("l" if i == 0 else "c") for i, k in
+            enumerate(kinds + ["c"] * (ncols - len(kinds)))]
+    return "|" + "|".join(spec[:ncols]) + "|"
+
+
+def template_rules(tabular):
+    """If the table has no rules at all, give it the template's grid; make the header row bold."""
+    head = re.match(r"(\\begin\{tabular\}\{(?:[^{}]|\{[^{}]*\})*\})", tabular)
+    body = tabular[head.end():tabular.rfind("\\end{tabular}")]
+    if not re.search(r"\\(hline|cline|toprule|midrule|bottomrule)", body):
+        rows = [r.strip() for r in re.split(r"\\\\(?:\[[^\]]*\])?", body) if r.strip()]
+        body = "\n\\hline\n" + "\n".join(r + " \\\\\n\\hline" for r in rows) + "\n"
+    # bold header row, when it is plain text
+    rows = re.split(r"(\\\\)", body, maxsplit=1)
+    first = rows[0]
+    if "\\textbf" not in first and "\\multicolumn" not in first and "&" in first:
+        cells = first.split("&")
+        lead = re.match(r"\s*(\\hline\s*)?", cells[0]).group(0)
+        cells[0] = cells[0][len(lead):]
+        cells = [("\\textbf{" + c.strip() + "}") if c.strip() else c for c in cells]
+        rows[0] = lead + " & ".join(cells) + " "
+        body = "".join(rows)
+    return head.group(1) + body + "\\end{tabular}"
+
+
+def fix_tables(latex):
+    """IEEE template rules for tables: caption (table head) above, label after the caption, 8 pt text,
+    the template's grid, placed at the top of a column. Width:
+      - fits one column  -> table
+      - wider            -> table* across both columns, text columns wrap
+      - very wide (9+ columns) -> sidewaystable* on its own landscape page
+    Rows are opened up with \\arraystretch 1.3 (IEEEtran_HOWTO). A final safety box guarantees
+    nothing can run into the other column."""
+    used = set()
+
+    def place(m):
+        env, body = m.group(1), m.group(3)
+        tab = re.search(r"\\begin\{tabular\}.*?\\end\{tabular\}", body, re.S)
+        parsed = tabular_cells(tab.group(0)) if tab else None
+        if not parsed:
+            return m.group(0)
+        spec_m, kinds, cells, ncols = parsed
+        natural, smallest = column_needs(cells, ncols)
+        # IEEE: one column if it fits; otherwise across both columns; landscape page only if still too wide.
+        # Long cells wrap; the 8 pt text is never shrunk.
+        choice = None
+        levels = ([("column", "table", r"\columnwidth")] if not env.endswith("*") and ncols <= 6 else []) + \
+                 [("page", "table*", r"\textwidth"), ("landscape", "sidewaystable*", r"\textheight")]
+        for level, new_env, limit in levels:
+            if fits(natural, ncols, WIDTH_PT[level]):
+                choice = (new_env, limit, plain_spec(kinds, ncols))
+                break
+            if fits(smallest, ncols, WIDTH_PT[level]):
+                choice = (new_env, limit, wrapped_spec(cells, ncols, WIDTH_PT[level]))
+                break
+        if choice is None:  # extremely wide: landscape page, scaled as a last resort
+            choice = ("sidewaystable*", r"\textheight", wrapped_spec(cells, ncols, WIDTH_PT["landscape"]))
+        new_env, limit, spec = choice
+        if new_env.startswith("sideways"):
+            used.add("rotating")
+        tabular = tab.group(0)
+        tabular = tabular[:spec_m.start(1)] + spec + tabular[spec_m.end(1):]
+        tabular = template_rules(tabular)
+        used.update({"array", "adjustbox"})
+        rest = body.replace(tab.group(0), "")
+        cap = re.search(r"\\caption\{", rest)
+        caption = ""
+        if cap:
+            c_text, c_end = find_group(rest, cap.end() - 1)
+            caption = "\\caption{" + c_text.strip().rstrip(".") + "}"
+            rest = rest[:cap.start()] + rest[c_end:]
+        lab = re.search(r"\\label\{[^}]*\}", rest)
+        label = lab.group(0) if lab else ""
+        notes = re.sub(r"\\label\{[^}]*\}|\\centering|\\begin\{center\}|\\end\{center\}|"
+                       r"\\(footnotesize|small|scriptsize|tiny|normalsize)\b|\\(begin|end)\{adjustbox\}(\{[^}]*\})?",
+                       "", rest).strip()
+        inner = ("\n\\renewcommand{\\arraystretch}{1.3}\n" + caption + label + "\n\\centering\n\\footnotesize\n"
+                 "\\begin{adjustbox}{max width=" + limit + "}\n" + tabular + "\n\\end{adjustbox}\n"
+                 + (notes + "\n" if notes else ""))
+        opt = "" if new_env.startswith("sideways") else "[!t]"
+        return "\\begin{" + new_env + "}" + opt + inner + "\\end{" + new_env + "}"
+
+    latex = re.sub(r"\\begin\{(table\*?|sidewaystable\*?)\}(\[[^\]]*\])?(.*?)\\end\{\1\}", place, latex, flags=re.S)
+    for pkg in ("array", "adjustbox", "rotating"):
+        if pkg in used:
+            latex = add_package(latex, pkg)
+    return latex
+
+
+def fix_figures(latex):
+    """Template figure layout: [!t] placement, centred, column width, label after caption."""
+    def place(m):
+        env, body = m.group(1), m.group(3)
+        body = re.sub(r"\\centerline\{(\\includegraphics(\[[^\]]*\])?\{[^}]*\})\}", r"\\centering\n\1", body)
+        width = r"\textwidth" if env.endswith("*") else r"\columnwidth"
+        body = re.sub(r"\\includegraphics(\[[^\]]*\])?\{", lambda g: "\\includegraphics[width=" + width + "]{", body)
+        if "\\centering" not in body:
+            body = "\n\\centering" + body
+        cap = re.search(r"\\caption\{", body)
+        if cap:  # IEEE figure captions end with a full stop
+            c_text, c_end = find_group(body, cap.end() - 1)
+            if c_text.strip() and not c_text.strip().endswith((".", "?", "!")):
+                body = body[:cap.start()] + "\\caption{" + c_text.strip() + ".}" + body[c_end:]
+        cap = re.search(r"\\caption\{", body)
+        lab = re.search(r"\\label\{[^}]*\}", body)
+        if cap and lab and lab.start() < cap.start():  # IEEE: label must follow the caption
+            label = lab.group(0)
+            body = body.replace(label, "", 1)
+            cap = re.search(r"\\caption\{", body)
+            c_text, c_end = find_group(body, cap.end() - 1)
+            body = body[:c_end] + label + body[c_end:]
+        return "\\begin{" + env + "}[!t]" + body + "\\end{" + env + "}"
+    return re.sub(r"\\begin\{(figure\*?)\}(\[[^\]]*\])?(.*?)\\end\{\1\}", place, latex, flags=re.S)
+
+
+# =============================================================================================
+# 7. IEEE check: figures, tables, equations, references, numbering, structure
+# =============================================================================================
+METHOD_WORDS = r"architecture|method|methodology|proposed|model|framework|algorithm|design|approach|system"
+
+
+def check_paper(latex, unnumbered_fixed=0, where_fixed=0):
+    """Returns a list of (kind, number, message). kind: fig, tab, eq, ref, gen."""
+    issues = []
+    pre, body, tail = split_doc(latex)
+    body = re.sub(r"\\verb(.)(.*?)\1", " ", body)  # example code shown verbatim is not real text
+    floats = r"figure\*?|table\*?|sidewaystable\*?|equation|align"
+    text_only = re.sub(r"\\begin\{(" + floats + r")\}.*?\\end\{\1\}", " ", body, flags=re.S)
+    text_only = re.sub(r"\\begin\{thebibliography\}.*?\\end\{thebibliography\}", " ", text_only, flags=re.S)
+
+    labels = re.findall(r"\\label\{([^}]*)\}", body)
+    for lab in sorted({l for l in labels if labels.count(l) > 1}):
+        issues.append(("gen", 0, f"The label \"{lab}\" is used twice, so one cross-reference points to the wrong item."))
+    for lab in sorted(set(re.findall(r"\\(?:eq|auto|c)?ref\{([^}]*)\}", body)) - set(labels)):
+        issues.append(("gen", 0, f"The text refers to \"{lab}\", which does not exist, so it would print as \"??\"."))
+
+    # Figures and tables: caption, label, cited before they appear, cited in order
+    first_cites = {"fig": [], "tab": []}
+    fig = tab = 0
+    for m in re.finditer(r"\\begin\{(figure\*?|table\*?|sidewaystable\*?)\}(.*?)\\end\{\1\}", body, re.S):
+        is_fig = m.group(1).startswith("figure")
+        if is_fig:
+            fig += 1
+            kind, num, name, what = "fig", fig, f"Fig. {fig}", "figure"
+        else:
+            tab += 1
+            kind, num, name, what = "tab", tab, f"Table {roman(tab)}", "table"
+        if "\\caption" not in m.group(2):
+            issues.append((kind, num, f"{name} has no caption. IEEE requires a caption for every {what}."))
+        lab = re.search(r"\\label\{([^}]*)\}", m.group(2))
+        if not lab:
+            issues.append((kind, num, f"{name} has no label, so the text cannot cite it. Cite it in the text "
+                                      f"before it appears."))
+            continue
+        pos = [r.start() for r in re.finditer(r"\\(?:auto|c)?ref\{" + re.escape(lab.group(1)) + r"\}", body)
+               if not (m.start() <= r.start() < m.end())]
+        if not pos:
+            issues.append((kind, num, f"{name} is never cited in the text. IEEE requires every {what} to be "
+                                      f"cited in the text before it appears."))
+        else:
+            first_cites[kind].append((min(pos), num, name))
+            if min(pos) > m.start():
+                issues.append((kind, num, f"{name} is first cited after it appears. IEEE: insert {what}s after "
+                                          f"they are cited in the text."))
+    for kind, label in (("fig", "Figures"), ("tab", "Tables")):
+        ordered = sorted(first_cites[kind])
+        if [n for _, n, _ in ordered] != sorted(n for _, n, _ in ordered):
+            issues.append(("gen", 0, f"{label} are first cited out of order "
+                                     f"({', '.join(nm for _, _, nm in ordered)}). IEEE numbers them in the "
+                                     f"order they are first cited."))
+
+    # Equations
+    eq = 0
+    for m in re.finditer(r"\\begin\{(equation|align)\}(.*?)\\end\{\1\}", body, re.S):
+        eq += 1
+        inner = re.sub(r"\\label\{[^}]*\}", "", m.group(2))
+        if not re.search(r"\\label\{", m.group(2)):
+            pass
+        after = body[m.end():m.end() + 250].lstrip().lower()
+        before = body[max(0, m.start() - 250):m.start()].lower()
+        symbols = re.findall(r"(?<![\\a-zA-Z])[a-zA-Z](?![a-zA-Z])", re.sub(r"\\[a-zA-Z]+", "", inner))
+        shared = after.startswith("\\begin{equation") or after.startswith("\\begin{align")
+        if symbols and not shared and not re.match(r"(where|in which|here)\b", after) and "where" not in before:
+            issues.append(("eq", eq, f"Equation ({eq}): make sure every symbol is defined just before or after "
+                                     f"it (IEEE: \"where x is ...\")."))
+    if unnumbered_fixed:
+        issues.append(("gen", 0, f"{unnumbered_fixed} displayed equation(s) had no number; they are now "
+                                 f"numbered, as IEEE requires (number equations consecutively)."))
+    if where_fixed:
+        issues.append(("gen", 0, f"{where_fixed} bulleted symbol list(s) after an equation were rewritten as one "
+                                 f"\"where ...\" sentence, as IEEE requires. Please read them once."))
+    for pat, msg in [
+        (r"\b(?:Eqs?\.|Eqn\.)\s*~?\(?\s*\d+\)?|\bequation\s*~?\(\d+\)",
+         "Equations are cited as \"(1)\", not \"Eq. (1)\" or \"equation (1)\", except at a sentence start."),
+        (r"\bFigure\s*~?\d+|\bfig\.?\s*~?\d+|\bFig\s+\d+",
+         "Figures are cited as \"Fig. 1\" in IEEE style, even at the beginning of a sentence."),
+        (r"\bTable\s*~?\d+\b", "Tables are numbered with Roman numerals in IEEE style (\"Table I\")."),
+        (r"\b(below|above|following|preceding) (figure|table|equation)\b",
+         "Refer to figures, tables and equations by number, not as \"the figure below\"."),
+        (r"\b(Ref\.|reference)\s*~?\\cite", "Refer simply to the reference number \"[3]\", not \"Ref. [3]\" or "
+                                             "\"reference [3]\", except at the beginning of a sentence."),
+    ]:
+        hits = list(re.finditer(pat, text_only))
+        if hits:
+            issues.append(("gen", 0, f"{msg} Found {len(hits)} time(s), e.g. \"{hits[0].group(0).strip()}\"."))
+
+    # Structure: method material inside Results
+    secs = list(re.finditer(r"\\section\*?\{([^}]*)\}", body))
+    for i, s in enumerate(secs):
+        if re.search(r"result|discussion|evaluation|experiment", s.group(1), re.I):
+            end = secs[i + 1].start() if i + 1 < len(secs) else len(body)
+            for sub in re.findall(r"\\subsection\{([^}]*)\}", body[s.end():end]):
+                if re.search(METHOD_WORDS, sub, re.I) and not re.search(r"setup|comparison|result|limitation", sub, re.I):
+                    issues.append(("gen", 0, f"\"{sub}\" is under \"{s.group(1)}\" but looks like methodology. "
+                                             f"Method material belongs in the Methodology section."))
+    for i, s in enumerate(secs):
+        end = secs[i + 1].start() if i + 1 < len(secs) else len(body)
+        if not re.sub(r"\\label\{[^}]*\}|%.*", "", body[s.end():end]).strip():
+            issues.append(("gen", 0, f"The section \"{s.group(1)}\" is empty."))
+    subs = len(re.findall(r"\\subsection\{", body))
+    if subs == 1:
+        issues.append(("gen", 0, "There is only one subsection in a section. IEEE: if there are not at least two "
+                                 "subtopics, do not introduce subheads."))
+
+    # References
+    keys = [k.strip() for k in re.findall(r"\\bibitem(?:\[[^\]]*\])?\{([^}]*)\}", body)]
+    cited = []
+    for group in re.findall(r"\\cite\{([^}]*)\}", body):
+        for k in group.split(","):
+            if k.strip() and k.strip() not in cited:
+                cited.append(k.strip())
+    for i, k in enumerate(keys):
+        if k not in cited:
+            issues.append(("ref", i + 1, f"Reference [{i + 1}] is never cited in the text. IEEE requires every "
+                                         f"reference to be cited at least once."))
+    for k in cited:
+        if k not in keys and not k.startswith("IEEEexample:"):
+            issues.append(("gen", 0, f"The text cites \"{k}\", but there is no matching reference (it would print "
+                                     f"as [?])."))
+    if not keys:
+        issues.append(("gen", 0, "The paper has no reference list."))
+    etal = [str(i + 1) for i, it in enumerate(re.split(r"\\bibitem", body)[1:]) if "et al." in it]
+    if etal and "IEEEtran.bst" not in body:
+        issues.append(("gen", 0, f"References [{'], ['.join(etal)}] use \"et al.\". The IEEE template asks for all "
+                                 f"authors' names unless there are six authors or more."))
+    if re.search(r"(?<!\\cite)\[\d+\]", text_only):
+        issues.append(("gen", 0, "Some citations are typed as plain numbers like [3] instead of being linked to "
+                                 "the reference list; check their numbering."))
+
+    # Leftover template text and items Gemini could not fill in
+    for phrase in ["dept. name of organization", "email address or ORCID", "Conference Paper Title",
+                   "Identify applicable funding agency", "Given Name Surname"]:
+        if phrase.lower() in body.lower():
+            issues.append(("gen", 0, f"Template text \"{phrase}\" is still in the paper. IEEE: remove all template "
+                                     f"text before submission."))
+    for note in re.findall(r"%\s*MISSING:\s*(.+)", latex):
+        issues.append(("gen", 0, f"Missing: {note.strip()}"))
+    for note in re.findall(r"%\s*CHECK:\s*(.+)", latex):
+        if "IEEE" not in note:
+            issues.append(("gen", 0, f"Check: {note.strip()}"))
+    return issues
+
+
+def mark_issues_in_latex(latex, issues):
+    """Put each problem as a % CHECK comment next to its item in the .tex file."""
+    pre, body, tail = split_doc(latex)
+    counters = {"fig": 0, "tab": 0, "eq": 0}
+
+    def at_item(m):
+        env = m.group(1)
+        kind = "fig" if env.startswith("figure") else ("eq" if env in ("equation", "align") else "tab")
+        counters[kind] += 1
+        notes = [t for k, n, t in issues if k == kind and n == counters[kind]]
+        return "".join(f"% CHECK: {t}\n" for t in notes) + m.group(0)
+    body = re.sub(r"\\begin\{(figure\*?|table\*?|sidewaystable\*?|equation|align)\}", at_item, body)
+    count = [0]
+
+    def bib(m):
+        count[0] += 1
+        notes = [t for k, n, t in issues if k == "ref" and n == count[0]]
+        return "".join(f"% CHECK: {t}\n" for t in notes) + m.group(0)
+    body = re.sub(r"\\bibitem(?:\[[^\]]*\])?\{[^}]*\}", bib, body)
+    general = [t for k, n, t in issues if k == "gen"]
+    if general:
+        body = "\n" + "".join(f"% CHECK: {t}\n" for t in general) + body
+    return join_doc(pre, body, tail)
+
+
+# =============================================================================================
+# 6b. References: formatted by the official IEEE BibTeX style (IEEEtran.bst + IEEEabrv.bib)
+# =============================================================================================
+BST_CONTROL = """@IEEEtranBSTCTL{IEEEexample:BSTcontrol,
+  CTLuse_forced_etal       = "yes",
+  CTLmax_names_forced_etal = "5",
+  CTLnames_show_etal       = "1"
+}
+"""  # IEEE template: give all authors' names unless there are six authors or more (then "et al.")
+
+
+def extract_bib(answer):
+    """Split Gemini's answer into the LaTeX and the BibTeX entries after '% BIBTEX BEGIN'."""
+    m = re.search(r"%\s*BIBTEX BEGIN\s*\n(.*?)(?:%\s*BIBTEX END|$)", answer, re.S)
+    if not m:
+        return answer, ""
+    bib = "\n".join(re.sub(r"^\s*%\s?", "", l) if l.strip().startswith("%") and "@" in l else l
+                    for l in m.group(1).splitlines())
+    bib = re.sub(r"^\s*```\w*\s*$", "", bib, flags=re.M)  # code fences Gemini may add
+    return answer[:m.start()] + answer[m.end():], sanitize_bib(bib.strip()) + "\n"
+
+
+RAW_FIELDS = {"url", "doi", "urldate", "eprint"}
+
+
+def escape_text(value):
+    """Escape & % # _ that LaTeX would read as commands (outside $...$ math)."""
+    parts = re.split(r"(\$[^$]*\$)", value)
+    return "".join(x if x.startswith("$") else re.sub(r"(?<!\\)([&%#_])", r"\\\1", x) for x in parts)
+
+
+def sanitize_bib(bib):
+    """Make every text field safe for LaTeX; web links stay as they are (the url package prints them)."""
+    out, pos = [], 0
+    for m in re.finditer(r"\b([A-Za-z]+)\s*=\s*([\"{])", bib):
+        if m.start() < pos:
+            continue
+        field, start = m.group(1).lower(), m.end(2) - 1
+        if m.group(2) == "{":
+            value, end = find_group(bib, start)
+            close = "}"
+        else:
+            i, depth = start + 1, 0
+            while i < len(bib):
+                ch = bib[i]
+                if ch == "{" and bib[i - 1] != "\\":
+                    depth += 1
+                elif ch == "}" and bib[i - 1] != "\\":
+                    depth -= 1
+                elif ch == '"' and depth == 0 and bib[i - 1] != "\\":
+                    break
+                i += 1
+            value, end, close = bib[start + 1:i], i + 1, '"'
+        if field not in RAW_FIELDS:
+            value = escape_text(value)
+        out.append(bib[pos:start + 1] + value + close)
+        pos = end
+    out.append(bib[pos:])
+    return "".join(out)
+
+
+def run_bibtex(latex, bib):
+    """Format the references with IEEEtran.bst. Returns the thebibliography text (.bbl) or None."""
+    if not bib.strip() or shutil.which("bibtex") is None or shutil.which("pdflatex") is None:
+        return None
+    pre, body, tail = split_doc(latex)
+    order = []
+    for group in re.findall(r"\\cite\{([^}]*)\}", body):
+        for k in group.split(","):
+            if k.strip() and k.strip() not in order:
+                order.append(k.strip())
+    # a tiny document that cites in the paper's order: IEEEtran.bst numbers by first citation
+    doc = ("\\documentclass[conference]{IEEEtran}\n\\begin{document}\n\\bstctlcite{IEEEexample:BSTcontrol}\n"
+           + ("\\cite{" + ",".join(order) + "}\n" if order else "")
+           + "\\nocite{*}\n\\bibliographystyle{IEEEtran}\n\\bibliography{IEEEabrv,refs}\n\\end{document}\n")
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            for src in (IEEETRAN_CLS, IEEETRAN_BST, IEEE_ABRV_BIB):
+                if src.exists():
+                    shutil.copy(src, tmp)
+            if not os.path.exists(os.path.join(tmp, "IEEEabrv.bib")):
+                found = subprocess.run(["kpsewhich", "IEEEabrv.bib"], capture_output=True, text=True).stdout.strip()
+                if found:
+                    shutil.copy(found, tmp)
+            with open(os.path.join(tmp, "refs.bib"), "w", encoding="utf-8") as f:
+                f.write(BST_CONTROL + "\n" + bib)
+            with open(os.path.join(tmp, "refs.tex"), "w", encoding="utf-8") as f:
+                f.write(doc)
+            subprocess.run(["pdflatex", "-draftmode", "-interaction=nonstopmode", "refs.tex"],
+                           cwd=tmp, capture_output=True, timeout=120)
+            subprocess.run(["bibtex", "refs"], cwd=tmp, capture_output=True, timeout=120)
+            bbl = os.path.join(tmp, "refs.bbl")
+            if os.path.exists(bbl):
+                with open(bbl, encoding="utf-8", errors="ignore") as f:
+                    text = f.read()
+                return text if "\\bibitem" in text else None
+    except Exception:
+        return None
+    return None
+
+
+def resolve_bibliography(latex, bib):
+    """Put the IEEEtran.bst-formatted reference list into the paper, so the .tex is self-contained
+    (no .bib needed to compile it) and the Word file gets exactly the same references."""
+    bbl = run_bibtex(latex, bib)
+    if not bbl:
+        return latex, False
+    if "\\url{" in bbl:  # web links: the url package prints %, #, _ and & in them correctly
+        latex = add_package(latex, "url")
+    pre, body, tail = split_doc(latex)
+    body = re.sub(r"\\bstctlcite\{[^}]*\}\s*", "", body)
+    body = re.sub(r"\\bibliographystyle\{[^}]*\}\s*", "", body)
+    marker = "% References formatted by the official IEEE BibTeX style IEEEtran.bst (IEEEtranBST2)\n"
+    if re.search(r"\\bibliography\{[^}]*\}", body):
+        body = re.sub(r"\\bibliography\{[^}]*\}", lambda m: marker + bbl.strip(), body, count=1)
+    else:
+        body = body.rstrip() + "\n" + marker + bbl.strip() + "\n"
+    body = re.sub(r"\\begin\{thebibliography\}.*?\\end\{thebibliography\}",
+                  lambda m: m.group(0), body, flags=re.S)
+    return join_doc(pre, body, tail), True
+
+
+def prepare_latex(answer, paper):
+    """All automatic fixes, in order. Returns (latex, issues, bib)."""
+    answer, bib = extract_bib(answer)
+    latex = clean_output(answer)
+    latex = enforce_preamble(latex, paper)
+    latex, used_bst = resolve_bibliography(latex, bib)
+    latex = remove_template_text(latex)
+    latex, where_fixed = fix_where_lists(latex)
+    latex, unnumbered = fix_equations(latex)
+    latex = fix_cross_references(latex)
+    latex = remove_empty_sections(latex)
+    latex = fix_references(latex)
+    latex = fix_figures(latex)
+    latex = fix_tables(latex)
+    issues = check_paper(latex, unnumbered, where_fixed)
+    if bib and not used_bst:
+        issues.append(("gen", 0, "The references could not be formatted with IEEEtran.bst (BibTeX), so the "
+                                 "reference list may be incomplete. Check the reference list."))
+    latex = mark_issues_in_latex(latex, issues)
+    return latex, issues, bib
+
+
+# =============================================================================================
+# 8. PDF: compiled with the official IEEEtran class, comments added for every problem
+# =============================================================================================
+def package_installed(pkg):
+    if shutil.which("kpsewhich") is None:
+        return True
+    return bool(subprocess.run(["kpsewhich", pkg + ".sty"], capture_output=True, text=True).stdout.strip())
+
+
+def drop_missing_packages(tex_path):
+    """If the server lacks a LaTeX package the paper does not really need, leave it out so the PDF is still made
+    (for example algorithmic.sty when packages.txt has no texlive-science)."""
+    with open(tex_path, encoding="utf-8") as f:
+        tex = f.read()
+    pre, body, tail = split_doc(tex)
+
+    def fix(m):
+        keep = [p.strip() for p in m.group(2).split(",") if p.strip() and package_installed(p.strip())]
+        return f"\\usepackage{m.group(1) or ''}{{{','.join(keep)}}}" if keep else ""
+    new_pre = re.sub(r"\\usepackage(\[[^\]]*\])?\{([^}]*)\}", fix, pre)
+    if new_pre != pre:
+        if "{adjustbox}" not in new_pre:  # without adjustbox, tables are set at their natural width
+            body = re.sub(r"\\begin\{adjustbox\}\{[^}]*\}|\\end\{adjustbox\}", "", body)
+        with open(tex_path, "w", encoding="utf-8") as f:
+            f.write(join_doc(new_pre, body, tail))
+
+
+def make_pdf(tmp):
+    if shutil.which("pdflatex") is None:
+        return None, ("PDF: LaTeX is not installed on the server. Check that packages.txt is in GitHub with "
+                      "exactly that name, then reboot the app.")
+    if IEEETRAN_CLS.exists():
+        shutil.copy(IEEETRAN_CLS, os.path.join(tmp, "IEEEtran.cls"))
+    try:
+        drop_missing_packages(os.path.join(tmp, "main.tex"))
+        run = None
+        for _ in range(3):
+            run = subprocess.run(["pdflatex", "-interaction=nonstopmode", "main.tex"],
+                                 cwd=tmp, capture_output=True, text=True, timeout=180)
+            if "Rerun to get" not in run.stdout and "undefined references" not in run.stdout:
+                break
+        pdf_path = os.path.join(tmp, "main.pdf")
+        if os.path.exists(pdf_path):
+            with open(pdf_path, "rb") as f:
+                return f.read(), None
+        errors = [l for l in run.stdout.splitlines() if l.startswith("!")]
+        return None, "PDF: LaTeX stopped with: " + " | ".join(errors[:5] or [run.stdout[-800:]])
+    except Exception as e:
+        return None, f"PDF: {e}"
+
+
+def annotate_pdf(pdf_bytes, issues):
+    """Add each problem as a comment (sticky note) next to its figure, table, equation or reference."""
+    try:
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    except Exception:
+        return pdf_bytes
+
+    def find(text):
+        for page in doc:
+            hits = page.search_for(text)
+            if hits:
+                return page, hits[0]
+        return None, None
+    for kind, num, text in issues:
+        page, box = None, None
+        if kind == "fig":
+            page, box = find(f"Fig. {num}.")
+        elif kind == "tab":
+            page, box = find(f"TABLE {roman(num)}")
+        elif kind == "eq":
+            page, box = find(f"({num})")
+        elif kind == "ref":
+            page, box = find(f"[{num}]")
+        if page is None:
+            page = doc[0]
+        point = fitz.Point(max(box.x0 - 16, 4), max(box.y0, 4)) if box else fitz.Point(8, 40)
+        annot = page.add_text_annot(point, text, icon="Comment")
+        annot.set_info(title="IEEE Formatter")
+        annot.update()
+    out = doc.tobytes()
+    doc.close()
+    return out
+
+
+# =============================================================================================
+# 9. Word: built on the official IEEE Word template and its own styles
+#    (paper title, Author, Abstract, Keywords, Heading 1-5, Body Text, bullet list, equation,
+#     table head, table col head, table copy, figure caption, references)
+#    The template's own numbering gives "I.", "A.", "1)", "Fig. 1.", "TABLE I.", "[1]".
+# =============================================================================================
+PAGE = {  # measured from conference-template-letter.docx and conference-template-a4.docx (twentieths of a point)
+    "letter": {"w": 12240, "h": 15840, "title_top": 1080, "top": 1080, "bottom": 1440,
+               "title_side": 893, "side": 907, "header": 720, "footer": 720},
+    "a4": {"w": 11906, "h": 16838, "title_top": 540, "top": 1080, "bottom": 1440,
+           "title_side": 893, "side": 907, "header": 720, "footer": 720},
+}
+COL_GAP = 360          # 0.25 in between the two columns
+EQ_CENTER, EQ_RIGHT = 2520, 5040   # template equation tabs: centre and right edge of a 3.5 in column
+
+
+def make_sect(paper, cols, start, landscape=False, title=False, balance=False, extra_side=0):
+    p = PAGE[paper]
+    sect = OxmlElement("w:sectPr")
+    t = OxmlElement("w:type")
+    t.set(qn("w:val"), start)
+    sect.append(t)
+    size = OxmlElement("w:pgSz")
+    w, h = (p["h"], p["w"]) if landscape else (p["w"], p["h"])
+    size.set(qn("w:w"), str(w))
+    size.set(qn("w:h"), str(h))
+    if landscape:
+        size.set(qn("w:orient"), "landscape")
+    sect.append(size)
+    mar = OxmlElement("w:pgMar")
+    side = (p["title_side"] if title else p["side"]) + int(extra_side)
+    for k, v in (("top", p["title_top"] if title else p["top"]), ("right", side), ("bottom", p["bottom"]),
+                 ("left", side), ("header", p["header"]), ("footer", p["footer"]), ("gutter", 0)):
+        mar.set(qn("w:" + k), str(v))
+    sect.append(mar)
+    c = OxmlElement("w:cols")
+    c.set(qn("w:num"), str(cols))
+    c.set(qn("w:space"), str(COL_GAP))
+    sect.append(c)
+    return sect
+
+
+def merge_template_numbering(docx_path, template_bytes):
+    """Pandoc keeps the template's numbering formats but drops the links its styles use (headings,
+    Fig. 1., TABLE I., [1], bullets). Put those links back. Returns Pandoc's bullet-list numIds."""
+    tz = zipfile.ZipFile(io.BytesIO(template_bytes))
+    tnum = tz.read("word/numbering.xml").decode("utf8")
+    with zipfile.ZipFile(docx_path) as z:
+        files = {n: z.read(n) for n in z.namelist()}
+    pnum = files.get("word/numbering.xml", b"").decode("utf8")
+    if not pnum:
+        files["word/numbering.xml"] = tnum.encode("utf8")
+        pnum = tnum
+        p_nums = []
+    else:
+        p_nums = re.findall(r"<w:num\b[^>]*>.*?</w:num>", pnum, re.S)
+    p_abs = {re.search(r'w:abstractNumId="(\d+)"', a).group(1): a
+             for a in re.findall(r"<w:abstractNum\b.*?</w:abstractNum>", pnum, re.S)}
+    t_abs = {re.search(r'w:abstractNumId="(\d+)"', a).group(1): a
+             for a in re.findall(r"<w:abstractNum\b.*?</w:abstractNum>", tnum, re.S)}
+    have_nums = set(re.findall(r'<w:num w:numId="(\d+)"', pnum))
+    t_nums = [n for n in re.findall(r"<w:num\b[^>]*>.*?</w:num>", tnum, re.S)
+              if re.search(r'w:numId="(\d+)"', n).group(1) not in have_nums]
+    bullet_ids = set()
+    for n in p_nums:  # Pandoc's own lists
+        nid = re.search(r'w:numId="(\d+)"', n).group(1)
+        aid = re.search(r'<w:abstractNumId w:val="(\d+)"', n).group(1)
+        abs_xml = p_abs.get(aid, "")
+        fmt = re.search(r'<w:numFmt w:val="([^"]+)"', abs_xml)
+        if not fmt or fmt.group(1) == "bullet":
+            bullet_ids.add(nid)
+        elif abs_xml and aid not in t_abs:  # Pandoc's own ordered lists print 1), 2) like IEEE
+            pnum = pnum.replace(abs_xml, abs_xml.replace('w:val="%1."', 'w:val="%1)"'))
+    missing_abs = [t_abs[aid] for n in t_nums for aid in re.findall(r'<w:abstractNumId w:val="(\d+)"', n)
+                   if aid not in p_abs and aid in t_abs]
+    if missing_abs:
+        first_num = re.search(r"<w:num\b", pnum)
+        cut = first_num.start() if first_num else pnum.rfind("</w:numbering>")
+        pnum = pnum[:cut] + "".join(dict.fromkeys(missing_abs)) + pnum[cut:]
+    pnum = pnum.replace("</w:numbering>", "".join(t_nums) + "</w:numbering>")
+    files["word/numbering.xml"] = pnum.encode("utf8")
+    rels = files.get("word/_rels/document.xml.rels", b"").decode("utf8")
+    if "numbering.xml" not in rels:
+        rels = rels.replace("</Relationships>", '<Relationship Id="rIdNum1" Type="http://schemas.openxmlformats.org/'
+                            'officeDocument/2006/relationships/numbering" Target="numbering.xml"/></Relationships>')
+        files["word/_rels/document.xml.rels"] = rels.encode("utf8")
+        ct = files["[Content_Types].xml"].decode("utf8")
+        if "numbering.xml" not in ct:
+            ct = ct.replace("</Types>", '<Override PartName="/word/numbering.xml" ContentType="application/'
+                            'vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/></Types>')
+            files["[Content_Types].xml"] = ct.encode("utf8")
+    with zipfile.ZipFile(docx_path, "w", zipfile.ZIP_DEFLATED) as z:
+        for n, b in files.items():
+            z.writestr(n, b)
+    return bullet_ids
+
+
+def parse_authors(latex):
+    """[(name, [affiliation lines])] from the \\author block."""
+    pre, body, tail = split_doc(latex)
+    a = body.find("\\author{")
+    if a < 0:
+        return []
+    arg, _ = find_group(body, a + len("\\author"))
+    people = []
+    for part in re.split(r"\\and\b", arg):
+        n = re.search(r"\\IEEEauthorblockN\{", part)
+        f = re.search(r"\\IEEEauthorblockA\{", part)
+        name = find_group(part, n.end() - 1)[0] if n else ""
+        aff = find_group(part, f.end() - 1)[0] if f else ""
+        lines = []
+        for line in re.split(r"\\\\", aff):
+            line = line.strip()
+            if not line:
+                continue
+            italic = line.startswith("\\textit{")
+            line = re.sub(r"\\textit\{(.*)\}", r"\1", line)
+            line = re.sub(r"\\textsuperscript\{([^}]*)\}", r"\1", line)
+            line = re.sub(r"\\[a-zA-Z]+\{([^}]*)\}", r"\1", line).replace("\\&", "&").replace("~", " ")
+            lines.append((line.strip(), italic))
+        name = re.sub(r"\\[a-zA-Z]+\{([^}]*)\}", r"\1", name).replace("~", " ").strip()
+        if name:
+            people.append((name, lines))
+    return people
+
+
+def keywords_of(latex):
+    m = re.search(r"\\begin\{IEEEkeywords\}(.*?)\\end\{IEEEkeywords\}", latex, re.S)
+    return " ".join(m.group(1).split()).strip() if m else ""
+
+
+def latex_for_word(latex):
+    """Turn the IEEEtran LaTeX into plain LaTeX for Pandoc. Numbers that LaTeX would print
+    (citations, equation, figure, table and section references) are written in, because Word's own
+    template numbering handles headings, captions and the reference list."""
+    pre, body, tail = split_doc(latex)
+    t = body
+    t = replace_command(t, "url", lambda a: "\\url{" + re.sub(r"(?<!\\)%", r"\\%", a) + "}")
+    t = re.sub(r"(?<!\\)%[^\n]*", "", t)  # comments (CHECK notes become Word comments instead); keeps \\%
+    t = re.sub(r"\\IEEEoverridecommandlockouts|\\maketitle", "", t)
+    if "\\author{" in t:
+        a = t.find("\\author{")
+        _, end = find_group(t, a + len("\\author"))
+        t = t[:a] + t[end:]
+    # stray author commands left outside \author{} (badly formed input) would stop Pandoc
+    t = replace_command(t, "IEEEauthorblockN", lambda a: "")
+    t = replace_command(t, "IEEEauthorblockA", lambda a: "")
+    t = re.sub(r"(?m)^\s*\\and\s*$", "", t)
+    t = re.sub(r"\\begin\{IEEEkeywords\}.*?\\end\{IEEEkeywords\}", "\n\nKEYWORDSHERE\n\n", t, flags=re.S)
+    t = replace_command(t, "thanks", lambda a: "")
+    t = re.sub(r"\\begin\{adjustbox\}\{[^}]*\}|\\end\{adjustbox\}", "", t)
+
+    # numbers LaTeX would print
+    keys = re.findall(r"\\bibitem(?:\[[^\]]*\])?\{([^}]*)\}", t)
+    refnum = {k.strip(): i + 1 for i, k in enumerate(keys)}
+    labels = {}
+    eq = 0
+    for m in re.finditer(r"\\begin\{(equation|align)\}(.*?)\\end\{\1\}", t, re.S):
+        if m.group(1) == "align":
+            lines = [l for l in re.split(r"\\\\", m.group(2)) if l.strip()]
+            for l in lines:
+                if "\\nonumber" not in l and "\\notag" not in l:
+                    eq += 1
+                    for lab in re.findall(r"\\label\{([^}]*)\}", l):
+                        labels[lab] = str(eq)
+        else:
+            eq += 1
+            for lab in re.findall(r"\\label\{([^}]*)\}", m.group(2)):
+                labels[lab] = str(eq)
+    fig = tab = 0
+    for m in re.finditer(r"\\begin\{(figure\*?|table\*?|sidewaystable\*?)\}(.*?)\\end\{\1\}", t, re.S):
+        if m.group(1).startswith("figure"):
+            fig += 1
+            num = str(fig)
+        else:
+            tab += 1
+            num = roman(tab)
+        for lab in re.findall(r"\\label\{([^}]*)\}", m.group(2)):
+            labels[lab] = num
+    sec = sub = 0
+    for m in re.finditer(r"\\(section|subsection)(\*?)\{[^}]*\}(\\label\{([^}]*)\})?", t):
+        if m.group(2):
+            continue
+        if m.group(1) == "section":
+            sec += 1
+            sub = 0
+            if m.group(4):
+                labels[m.group(4)] = roman(sec)
+        else:
+            sub += 1
+            if m.group(4):
+                labels[m.group(4)] = f"{roman(sec)}-{chr(64 + sub)}"
+
+    def cites(arg):
+        nums = sorted({refnum[k.strip()] for k in arg.split(",") if k.strip() in refnum})
+        if not nums:
+            return "[?]"
+        parts, i = [], 0
+        while i < len(nums):
+            j = i
+            while j + 1 < len(nums) and nums[j + 1] == nums[j] + 1:
+                j += 1
+            parts.append(f"[{nums[i]}]" if j - i < 2 else f"[{nums[i]}]--[{nums[j]}]")
+            if j - i == 1:
+                parts.append(f"[{nums[j]}]")
+            i = j + 1
+        return ", ".join(parts)
+    t = replace_command(t, "cite", cites)
+    t = replace_command(t, "eqref", lambda a: "(" + labels.get(a.strip(), "?") + ")")
+    t = replace_command(t, "ref", lambda a: labels.get(a.strip(), "?"))
+    t = re.sub(r"\\label\{[^}]*\}", "", t)
+    t = re.sub(r"\\(nonumber|notag)\b", "", t)
+
+    # Wide or landscape tables and figures get a marker; Pandoc only knows plain table/figure
+    t = re.sub(r"\\begin\{sidewaystable\*?\}", lambda m: "\n\nLANDSTART\n\n\\begin{table}", t)
+    t = re.sub(r"\\end\{sidewaystable\*?\}", lambda m: "\\end{table}", t)
+    t = re.sub(r"\\begin\{(table|figure)\*\}(\[[^\]]*\])?", lambda m: "\n\nWIDESTART\n\n\\begin{" + m.group(1) + "}", t)
+    t = re.sub(r"\\end\{(table|figure)\*\}", lambda m: "\\end{" + m.group(1) + "}", t)
+    t = re.sub(r"\\footnotesize\b", "", t)
+    t = re.sub(r">\{[^{}]*\}", "", t)  # LaTeX-only column formatting (>{\\centering...}) confuses Pandoc
+
+    # Reference list: one marked paragraph per reference; the template style numbers them [1], [2] ...
+    def bib(m):
+        src = re.sub(r"\\BIBentry\w+|\\newblock|\\BIBdecl", "", m.group(1))
+        src = re.sub(r"\\hskip[^\\]*\\relax", " ", src)  # IEEEtran.bst spacing commands
+        src = re.sub(r"\\BIBforeignlanguage\{[^}]*\}", "", src)
+        items = re.split(r"\\bibitem(?:\[[^\]]*\])?\{[^}]*\}", src)[1:]
+        return "\\section*{References}\n\n" + "\n\n".join("REFITEM " + x.strip() for x in items) + "\n\n"
+    t = re.sub(r"\\begin\{thebibliography\}\{[^}]*\}(.*?)\\end\{thebibliography\}", bib, t, flags=re.S)
+    keep = "\n".join(l for l in pre.splitlines() if re.match(r"\\(newcommand|renewcommand|DeclareMathOperator)", l.strip()))
+    return "\\documentclass{article}\n\\usepackage{amsmath,amssymb}\n" + keep + "\n\\begin{document}\n" + t + \
+           "\n\\end{document}\n"
+
+
+def style_id(d, name):
+    s = next((x for x in d.styles if x.name and x.name.lower() == name.lower()), None)
+    return s
+
+
+def set_style(p, d, name):
+    s = style_id(d, name)
+    if s is not None:
+        p.style = s
+
+
+def add_run(p_el, text, italic=None, bold=None, size=None, font=None):
+    r = OxmlElement("w:r")
+    rpr = OxmlElement("w:rPr")
+    if font:
+        f = OxmlElement("w:rFonts")
+        for a in ("ascii", "hAnsi", "cs"):
+            f.set(qn("w:" + a), font)
+        rpr.append(f)
+    for flag, tag in ((bold, "w:b"), (italic, "w:i")):
+        if flag is not None:
+            e = OxmlElement(tag)
+            if not flag:
+                e.set(qn("w:val"), "0")
+            rpr.append(e)
+    if size:
+        sz = OxmlElement("w:sz")
+        sz.set(qn("w:val"), str(int(size * 2)))
+        rpr.append(sz)
+    if len(rpr):
+        r.append(rpr)
+    tx = OxmlElement("w:t")
+    tx.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    tx.text = text
+    r.append(tx)
+    p_el.append(r)
+    return r
+
+
+def new_paragraph(d, style_name):
+    p = OxmlElement("w:p")
+    ppr = OxmlElement("w:pPr")
+    s = style_id(d, style_name)
+    if s is not None:
+        ps = OxmlElement("w:pStyle")
+        ps.set(qn("w:val"), s.style_id)
+        ppr.append(ps)
+    p.append(ppr)
+    return p
+
+
+AUTHOR_PT = 9  # the IEEE Word template sets every author line (name and affiliation) to 9 pt
+
+
+def auto_spacing(ppr, before=True, after=False):
+    """Word 'auto' paragraph spacing, as the template uses on the title and the first author row."""
+    sp = OxmlElement("w:spacing")
+    if before:
+        sp.set(qn("w:before"), "100")
+        sp.set(qn("w:beforeAutospacing"), "1")
+    if after:
+        sp.set(qn("w:after"), "100")
+        sp.set(qn("w:afterAutospacing"), "1")
+    for old in ppr.findall(qn("w:spacing")):
+        ppr.remove(old)
+    ppr.append(sp)
+
+
+def build_author_block(d, people, anchor, paper):
+    """IEEE Word template author block: authors left to right, then down; each row is a continuous
+    section with one column per author (up to three), separated by column breaks; each author is one
+    paragraph in the template's Author style with line breaks: name, department (italic), organization
+    (italic), City, Country, email - every line 9 pt, exactly like the template. A part-filled last row
+    is centred."""
+    page_in = (PAGE[paper]["w"] - 2 * PAGE[paper]["title_side"]) / 1440
+    gap = 216  # 10.8 pt between author columns, as in the template
+    # The Word template puts up to 4 authors per row (a third row only for more than 8 authors). If any line is
+    # too long for a quarter-page column at 9 pt it would break mid-word, so then use 3 per row (as in LaTeX).
+    # lines may wrap between words (the template's own sample does); a single word (e.g., an email) must fit
+    longest = max(len(w) for name, lines in people for t in [name] + [l for l, _ in lines] for w in t.split())
+    quarter_pt = ((page_in * 1440 - 3 * gap) / 4) / 20
+    per_row = 4 if longest * AUTHOR_PT * 0.47 <= quarter_pt else 3
+    rows = [people[i:i + per_row] for i in range(0, len(people), per_row)]
+    last = anchor
+    for ri, row in enumerate(rows):
+        n = len(row)
+        # one paragraph per row, authors separated by column breaks - exactly like the template
+        p = new_paragraph(d, "Author")
+        ppr = p.find(qn("w:pPr"))
+        if ri == 0:
+            auto_spacing(ppr, before=True)
+        else:  # the template leaves two blank 9 pt lines plus auto spacing between rows (about 39 pt)
+            sp = OxmlElement("w:spacing")
+            sp.set(qn("w:before"), "754")
+            ppr.append(sp)
+        rpr = OxmlElement("w:rPr")  # paragraph mark 9 pt too, as in the template
+        for tag in ("w:sz", "w:szCs"):
+            e = OxmlElement(tag)
+            e.set(qn("w:val"), str(AUTHOR_PT * 2))
+            rpr.append(e)
+        ppr.append(rpr)
+        partial = n < per_row and ri > 0
+        for i, (name, lines) in enumerate(row):
+            if i > 0 or partial:  # a part-filled row starts after an empty spacer column
+                r = OxmlElement("w:r")
+                br = OxmlElement("w:br")
+                br.set(qn("w:type"), "column")
+                r.append(br)
+                p.append(r)
+            add_run(p, name, size=AUTHOR_PT)
+            for text, italic in lines:
+                r = OxmlElement("w:r")
+                r.append(OxmlElement("w:br"))
+                p.append(r)
+                add_run(p, text, italic=italic or None, size=AUTHOR_PT)
+        if partial:  # a column break after the last author keeps its lines together (no column balancing split)
+            r = OxmlElement("w:r")
+            br = OxmlElement("w:br")
+            br.set(qn("w:type"), "column")
+            r.append(br)
+            p.append(r)
+        sect = make_sect(paper, n, "continuous", title=True)  # the row's section ends here
+        if partial:
+            # a part-filled row keeps the full rows' column width and is centred, like the template:
+            # explicit columns = [spacer][author]...[author][spacer]
+            total = page_in * 1440
+            col_tw = int((total - (per_row - 1) * gap) / per_row)
+            spacer = int((total - n * col_tw - (n + 1) * gap) / 2)
+            cols = sect.find(qn("w:cols"))
+            cols.set(qn("w:num"), str(n + 2))
+            cols.set(qn("w:equalWidth"), "0")
+            for k, width in enumerate([spacer] + [col_tw] * n + [spacer]):
+                c = OxmlElement("w:col")
+                c.set(qn("w:w"), str(width))
+                if k < n + 1:
+                    c.set(qn("w:space"), str(gap))
+                cols.append(c)
+        sect.find(qn("w:cols")).set(qn("w:space"), str(gap))
+        ppr.append(sect)
+        last.addnext(p)
+        last = p
+    # The template ends the author block with an empty Author paragraph (11 pt, auto spacing before);
+    # that is the space between the affiliations and the abstract.
+    gap_p = new_paragraph(d, "Author")
+    gppr = gap_p.find(qn("w:pPr"))
+    sp = OxmlElement("w:spacing")  # exact value, so the gap is the template's 26.6 pt in every Word version
+    sp.set(qn("w:before"), "252")
+    sp.set(qn("w:after"), "0")
+    gppr.append(sp)
+    gppr.append(make_sect(paper, 1, "continuous", title=True))
+    last.addnext(gap_p)
+    last = gap_p
+    return last
+
+
+def wide_section(body_el, marker_p, paper, landscape):
+    """Everything between the marker and the end of the next table/figure goes in its own one-column
+    section (full page width, or a landscape page)."""
+    for r in marker_p.findall(qn("w:r")):
+        marker_p.remove(r)
+    ppr = marker_p.find(qn("w:pPr"))
+    if ppr is None:
+        ppr = OxmlElement("w:pPr")
+        marker_p.insert(0, ppr)
+    for old in ppr.findall(qn("w:pStyle")):
+        ppr.remove(old)
+    ppr.append(make_sect(paper, 2, "continuous"))  # ends the two-column text above
+    nxt = marker_p.getnext()
+    end_el = None
+    while nxt is not None:
+        if nxt.tag == qn("w:tbl") or nxt.findall(".//" + qn("w:drawing")):
+            end_el = nxt
+            cap = nxt.getnext()  # a figure caption follows its picture
+            if nxt.tag != qn("w:tbl") and cap is not None and cap.tag == qn("w:p") and not cap.findall(".//" + qn("w:drawing")):
+                end_el = cap
+            break
+        nxt = nxt.getnext()
+    if end_el is None:
+        return
+    pic = nxt if nxt.tag != qn("w:tbl") else None
+    if pic is not None:  # a full-width figure spans both columns (7.16 in)
+        for ext in pic.iter(qn("wp:extent")):
+            cx, cy = int(ext.get("cx")), int(ext.get("cy"))
+            new_cx = int(7.0 * 914400)
+            ext.set("cx", str(new_cx))
+            ext.set("cy", str(int(cy * new_cx / cx)))
+        for ext in pic.iter(qn("a:ext")):
+            cx, cy = int(ext.get("cx")), int(ext.get("cy"))
+            if cx:
+                ext.set("cx", str(int(7.0 * 914400)))
+                ext.set("cy", str(int(cy * 7.0 * 914400 / cx)))
+    after = OxmlElement("w:p")
+    ppr = OxmlElement("w:pPr")
+    sp = OxmlElement("w:spacing")
+    sp.set(qn("w:before"), "0")
+    sp.set(qn("w:after"), "120")
+    ppr.append(sp)
+    ppr.append(make_sect(paper, 1, "nextPage" if landscape else "continuous", landscape=landscape))
+    after.append(ppr)
+    end_el.addnext(after)
+    if landscape:
+        after.set("landscape-end", "1")
+
+
+def finish_word(path, latex, issues, paper, template_bytes):
+    bullet_ids = merge_template_numbering(path, template_bytes)
+    d = docx.Document(path)
+    body = d.element.body
+    people = parse_authors(latex)
+    keywords = keywords_of(latex)
+    paras = list(d.paragraphs)
+
+    # --- remove stray empty paragraphs Pandoc leaves between blocks (they add blank lines) ---
+    for el in list(body):
+        if el.tag == qn("w:p") and not "".join(t.text or "" for t in el.iter(qn("w:t"))).strip() \
+                and el.find(".//" + qn("w:drawing")) is None and el.find(".//" + qn("m:oMath")) is None \
+                and el.find(".//" + qn("m:oMathPara")) is None and el.find(".//" + qn("w:sectPr")) is None:
+            body.remove(el)
+    paras = list(d.paragraphs)
+
+    # --- styles: map Pandoc's names onto the IEEE template's styles ---
+    eq_number = 0
+    in_refs = False
+    title_p = None
+    for p in paras:
+        el = p._element
+        ps = el.find(qn("w:pPr") + "/" + qn("w:pStyle")) if el.find(qn("w:pPr")) is not None else None
+        name = {"Title": "Title", "AbstractTitle": "Abstract Title", "Abstract": "Abstract",
+                "ImageCaption": "Image Caption", "TableCaption": "Table Caption",
+                "FirstParagraph": "Body Text", "BodyText": "Body Text", "Compact": "Body Text",
+                "CaptionedFigure": "Figure"}.get(ps.get(qn("w:val")) if ps is not None else "", None)
+        if name is None:
+            name = p.style.name if p.style is not None else ""
+        text = p.text.strip()
+        if name == "Title":
+            set_style(p, d, "paper title")
+            auto_spacing(el.get_or_add_pPr(), before=True, after=True)
+            title_p = p
+        elif name in ("Abstract Title", "AbstractTitle"):
+            el.getparent().remove(el)
+        elif name == "Abstract":
+            set_style(p, d, "Abstract")
+            first = el.find(qn("w:r"))
+            r = OxmlElement("w:r")
+            rpr = OxmlElement("w:rPr")
+            rpr.append(OxmlElement("w:i"))
+            r.append(rpr)
+            tx = OxmlElement("w:t")
+            tx.text = "Abstract\u2014"
+            r.append(tx)
+            if first is not None:
+                first.addprevious(r)
+            else:
+                el.append(r)
+        elif text == "KEYWORDSHERE":
+            for r in el.findall(qn("w:r")):
+                el.remove(r)
+            set_style(p, d, "Keywords")
+            add_run(el, "Keywords\u2014" + keywords, italic=True)
+        elif name.startswith("Heading"):
+            if re.fullmatch(r"acknowledge?ments?|references", text, re.I):
+                set_style(p, d, "Heading 5")
+                in_refs = text.lower() == "references"
+            else:
+                level = int(re.search(r"\d", name).group(0)) if re.search(r"\d", name) else 1
+                set_style(p, d, f"Heading {min(level, 4)}")
+        elif text.startswith("REFITEM"):
+            set_style(p, d, "references")
+            p.paragraph_format.left_indent = Pt(17.7)  # template: 17.7 pt hanging indent for [n]
+            p.paragraph_format.first_line_indent = Pt(-17.7)
+            for t in el.iter(qn("w:t")):
+                if t.text and "REFITEM" in t.text:
+                    t.text = t.text.replace("REFITEM ", "", 1).replace("REFITEM", "", 1)
+                    break
+        elif name in ("Image Caption", "ImageCaption"):
+            set_style(p, d, "figure caption")
+        elif name in ("Table Caption", "TableCaption"):
+            set_style(p, d, "table head")
+            p.paragraph_format.keep_with_next = True
+        elif el.find(qn("m:oMathPara")) is not None:
+            # display equation: template "equation" style, centre tab, number at the right edge
+            eq_number += 1
+            set_style(p, d, "equation")
+            mp = el.find(qn("m:oMathPara"))
+            maths = mp.findall(qn("m:oMath"))
+            ppr = el.get_or_add_pPr()
+            tabs = OxmlElement("w:tabs")
+            for val, pos in (("center", EQ_CENTER), ("right", EQ_RIGHT)):
+                tb = OxmlElement("w:tab")
+                tb.set(qn("w:val"), val)
+                tb.set(qn("w:pos"), str(pos))
+                tabs.append(tb)
+            ppr.append(tabs)
+            tab_run = OxmlElement("w:r")
+            tab_run.append(OxmlElement("w:tab"))
+            mp.addprevious(tab_run)
+            for mth in maths:
+                mp.addprevious(mth)
+            tab_run2 = OxmlElement("w:r")
+            tab_run2.append(OxmlElement("w:tab"))
+            mp.addprevious(tab_run2)
+            num_run = add_run(el, f"({eq_number})", font="Times New Roman")
+            mp.addprevious(num_run)
+            el.remove(mp)
+        elif el.findall(".//" + qn("w:drawing")):
+            set_style(p, d, "Normal")
+            p.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            p.paragraph_format.keep_with_next = True
+            p.paragraph_format.space_before = Pt(6)
+        elif text in ("WIDESTART", "LANDSTART"):
+            pass
+        else:
+            numpr = el.find(qn("w:pPr") + "/" + qn("w:numPr")) if el.find(qn("w:pPr")) is not None else None
+            if numpr is not None:
+                nid = numpr.find(qn("w:numId")).get(qn("w:val"))
+                if nid in bullet_ids:
+                    el.find(qn("w:pPr")).remove(numpr)
+                    set_style(p, d, "bullet list")
+                else:
+                    set_style(p, d, "Body Text")
+                    p.paragraph_format.first_line_indent = Pt(-14.4)
+                    p.paragraph_format.left_indent = Pt(28.8)
+            else:
+                set_style(p, d, "Body Text")
+
+    # Text right after an equation that continues the sentence ("where ...") is not indented
+    plist = list(d.paragraphs)
+    for i, p in enumerate(plist[:-1]):
+        if p.style is not None and p.style.name == "equation":
+            nxt = plist[i + 1]
+            if nxt.style is not None and nxt.style.name == "Body Text" and re.match(r"(where|with|and|in which|for)\b", nxt.text.strip()):
+                nxt.paragraph_format.first_line_indent = Pt(0)
+
+    # Greek letters upright in equations (IEEE: italicize Roman symbols, but not Greek symbols)
+    greek = set("αβγδεζηθικλμνξοπρστυφχψωΓΔΘΛΞΠΣΥΦΨΩϵϑϕϱϖ")
+    for mr in body.iter(qn("m:r")):
+        t = mr.find(qn("m:t"))
+        if t is not None and t.text and all(ch in greek for ch in t.text):
+            rpr = mr.find(qn("m:rPr"))
+            if rpr is None:
+                rpr = OxmlElement("m:rPr")
+                mr.insert(0, rpr)
+            if rpr.find(qn("m:sty")) is None:
+                sty = OxmlElement("m:sty")
+                sty.set(qn("m:val"), "p")
+                rpr.append(sty)
+
+    # Figures: column width (3.5 in) and centred; wide figures get the full width later
+    for shape in d.inline_shapes:
+        if shape.width and shape.height:
+            ratio = shape.height / shape.width
+            shape.width = Inches(3.45)
+            shape.height = Emu(int(Inches(3.45) * ratio))
+
+    # Tables: template style (grid lines, "table col head" header row, "table copy" body, 8 pt)
+    for tbl in d.tables:
+        tblpr = tbl._tbl.tblPr
+        for old in tblpr.findall(qn("w:tblBorders")):
+            tblpr.remove(old)
+        for old in tblpr.findall(qn("w:tblStyle")) + tblpr.findall(qn("w:tblCellMar")) + tblpr.findall(qn("w:tblLook")):
+            tblpr.remove(old)
+        borders = OxmlElement("w:tblBorders")  # template: single 1/4 pt lines on every edge
+        for edge in ("top", "left", "bottom", "right", "insideH", "insideV"):
+            b = OxmlElement("w:" + edge)
+            b.set(qn("w:val"), "single")
+            b.set(qn("w:sz"), "2")
+            b.set(qn("w:space"), "0")
+            b.set(qn("w:color"), "auto")
+            borders.append(b)
+        tblpr.append(borders)
+        mar = OxmlElement("w:tblCellMar")  # template (Normal Table): 5.4 pt left/right, 0 top/bottom
+        for edge, v in (("top", 0), ("left", 108), ("bottom", 0), ("right", 108)):
+            e = OxmlElement("w:" + edge)
+            e.set(qn("w:w"), str(v))
+            e.set(qn("w:type"), "dxa")
+            mar.append(e)
+        tblpr.append(mar)
+        w = tblpr.find(qn("w:tblW"))
+        if w is None:
+            w = OxmlElement("w:tblW")
+            tblpr.append(w)
+        w.set(qn("w:type"), "pct")
+        w.set(qn("w:w"), "5000")
+        jc = tblpr.find(qn("w:jc"))
+        if jc is None:
+            jc = OxmlElement("w:jc")
+            tblpr.append(jc)
+        jc.set(qn("w:val"), "center")
+        for ri, row in enumerate(tbl.rows):
+            for cell in row.cells:
+                tcpr = cell._tc.get_or_add_tcPr()  # template: cell text centred vertically
+                for old in tcpr.findall(qn("w:vAlign")):
+                    tcpr.remove(old)
+                va = OxmlElement("w:vAlign")
+                va.set(qn("w:val"), "center")
+                tcpr.append(va)
+                for cp in cell.paragraphs:
+                    set_style(cp, d, "table col head" if ri == 0 else "table copy")
+                    numeric = bool(cp.text.strip()) and bool(NUMERIC.match(cp.text.strip().replace("%", "")))
+                    if ri == 0 or numeric:  # headers centred (template); numbers centred like LaTeX "c"
+                        cp.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                    else:  # text cells keep the template's "table copy" alignment (justified)
+                        ppr_c = cp._element.find(qn("w:pPr"))
+                        if ppr_c is not None:
+                            for jc_old in ppr_c.findall(qn("w:jc")):
+                                ppr_c.remove(jc_old)
+        # a little space between the table and the text after it
+        nxt = tbl._tbl.getnext()
+        if nxt is not None and nxt.tag == qn("w:p") and nxt.find(".//" + qn("w:sectPr")) is None:
+            nps = nxt.find(".//" + qn("w:pStyle"))
+            if nps is not None and nps.get(qn("w:val")) == "BodyText":  # same 6 pt as between paragraphs
+                docx.text.paragraph.Paragraph(nxt, tbl._parent).paragraph_format.space_before = Pt(6)
+        # keep the table in one piece (Word moves it to the next column rather than splitting it)
+        for ri, row in enumerate(tbl.rows):
+            trpr = row._tr.get_or_add_trPr()
+            for old in list(trpr):
+                trpr.remove(old)
+            trpr.append(OxmlElement("w:cantSplit"))  # template row settings
+            hgt = OxmlElement("w:trHeight")  # rows at least 12 pt high
+            hgt.set(qn("w:val"), "240")
+            trpr.append(hgt)
+            if ri == 0:
+                trpr.append(OxmlElement("w:tblHeader"))  # header row repeats if a table runs on
+            if ri < len(tbl.rows) - 1:
+                for cell in row.cells:
+                    for cp in cell.paragraphs:
+                        cp.paragraph_format.keep_with_next = True
+        # column widths follow the content (longest text, capped), like LaTeX's l/c/p columns
+        ncols = len(tbl.columns)
+        longest = [6] * ncols
+        for ri, row in enumerate(tbl.rows):
+            for ci, cell in enumerate(row.cells[:ncols]):
+                text = cell.text.strip()
+                # bold headers are wider; long header words must not break mid-word
+                need = max([len(text)] + [len(w) * 1.25 + 1 for w in text.split()]) if ri == 0 else len(text)
+                longest[ci] = max(longest[ci], min(need, 40))
+        total_w = 5040  # one column; wide tables are stretched to 100% by their section
+        grid = tbl._tbl.tblGrid.findall(qn("w:gridCol"))
+        for ci, g in enumerate(grid[:ncols]):
+            g.set(qn("w:w"), str(int(total_w * longest[ci] / sum(longest))))
+        for row in tbl.rows:
+            for ci, cell in enumerate(row.cells[:ncols]):
+                cell.width = Emu(int(Inches(3.5) * longest[ci] / sum(longest)))
+
+    # --- page layout: title and authors full width, then two columns ---
+    final = body.find(qn("w:sectPr"))
+    if final is not None:
+        body.remove(final)
+    anchor = title_p._element if title_p is not None else body[0]
+    anchor.get_or_add_pPr().append(make_sect(paper, 1, "nextPage", title=True))
+    if people:
+        build_author_block(d, people, anchor, paper)
+
+    for p in list(d.paragraphs):
+        if p.text.strip() in ("WIDESTART", "LANDSTART"):
+            # a heading kept with the last paragraph before a section break stops Word balancing the
+            # columns above a full-width table, so release it there
+            prev = p._element.getprevious()
+            for _ in range(2):
+                if prev is None:
+                    break
+                ps = prev.find(".//" + qn("w:pStyle"))
+                if ps is not None and ps.get(qn("w:val", )).startswith("Heading"):
+                    kn = OxmlElement("w:keepNext")
+                    kn.set(qn("w:val"), "0")
+                    prev.get_or_add_pPr().append(kn) if hasattr(prev, "get_or_add_pPr") else prev.find(qn("w:pPr")).append(kn)
+                prev = prev.getprevious()
+            wide_section(body, p._element, paper, p.text.strip() == "LANDSTART")
+    # after a landscape page the text continues on a new portrait page
+    sects = [s for s in body.iter(qn("w:sectPr"))]
+    for prev, cur in zip(sects, sects[1:]):
+        pg = prev.find(qn("w:pgSz"))
+        if pg is not None and pg.get(qn("w:orient")) == "landscape":
+            cur.find(qn("w:type")).set(qn("w:val"), "nextPage")
+    for el in body.iter(qn("w:p")):
+        if "landscape-end" in el.attrib:
+            del el.attrib["landscape-end"]
+
+    # balanced columns on the last page: end the text with a continuous section break
+    end_p = OxmlElement("w:p")
+    eppr = OxmlElement("w:pPr")
+    eppr.append(make_sect(paper, 2, "continuous"))
+    end_p.append(eppr)
+    body.append(end_p)
+    body.append(make_sect(paper, 2, "continuous"))
+
+    # --- problems as Word comments on the figure, table, equation or reference ---
+    by_style = {"fig": "figure caption", "tab": "table head", "eq": "equation", "ref": "references"}
+    styled = {k: [p for p in d.paragraphs if p.style is not None and p.style.name == v] for k, v in by_style.items()}
+    for kind, num, text in issues:
+        targets = styled.get(kind, [])
+        target = targets[num - 1] if 0 < num <= len(targets) else None
+        if target is None:
+            target = title_p
+        if target is not None and target.runs:
+            try:
+                d.add_comment(target.runs, text=text, author="IEEE Formatter", initials="IF")
+            except Exception:
+                pass
+    d.save(path)
+
+
+def make_word(tmp, latex, issues, paper):
+    tpl = WORD_TEMPLATES[paper]
+    if not tpl.exists():
+        return None, [f"Word: the IEEE Word template {tpl.name} is missing. Upload it to the GitHub repository "
+                      f"next to app.py, then reboot the app."]
+    template_bytes = normalize_docx(tpl.read_bytes())
+    ref_path = os.path.join(tmp, "ieee_reference.docx")
+    with open(ref_path, "wb") as f:
+        f.write(template_bytes)
+    try:
+        word_tex = os.path.join(tmp, "word.tex")
+        with open(word_tex, "w", encoding="utf-8") as f:
+            f.write(latex_for_word(latex))
+        docx_path = os.path.join(tmp, "ieee_paper.docx")
+        args = [f"--resource-path={tmp}", f"--reference-doc={ref_path}"]
+        try:
+            pypandoc.convert_file(word_tex, "docx", outputfile=docx_path, extra_args=args)
+        except Exception:
+            # badly formed LaTeX (often in the title/author area): retry with stray \author and unknown
+            # environments removed, so the Word file is still made
+            with open(word_tex, encoding="utf-8") as f:
+                t = f.read()
+            t = re.sub(r"\\author\{|\\IEEEauthorblock[NA]\{", "{", t)
+            t = re.sub(r"\\and\b", "", t)
+            t = re.sub(r"\\begin\{(IEEE\w+)\}|\\end\{(IEEE\w+)\}", "", t)
+            with open(word_tex, "w", encoding="utf-8") as f:
+                f.write(t)
+            pypandoc.convert_file(word_tex, "docx", outputfile=docx_path, extra_args=args)
+        finish_word(docx_path, latex, issues, paper, template_bytes)
+        with open(docx_path, "rb") as f:
+            return f.read(), []
+    except Exception as e:
+        return None, [f"Word: {str(e)[-800:]}"]
+
+
+def build_outputs(latex, names, images, issues, paper):
+    """Make the PDF and Word files at the same time, with the figures in place."""
+    with tempfile.TemporaryDirectory() as tmp:
+        with open(os.path.join(tmp, "main.tex"), "w", encoding="utf-8") as f:
+            f.write(latex)
+        for name, (b, e) in zip(names, images):
+            with open(os.path.join(tmp, name), "wb") as f:
+                f.write(b)
+        word_dir = os.path.join(tmp, "word")
+        os.makedirs(word_dir)
+        for name, (b, e) in zip(names, images):
+            with open(os.path.join(word_dir, name), "wb") as f:
+                f.write(b)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pdf_job = pool.submit(make_pdf, tmp)
+            word_job = pool.submit(make_word, word_dir, latex, issues, paper)
+            pdf_bytes, pdf_problem = pdf_job.result()
+            docx_bytes, word_problems = word_job.result()
+    if pdf_bytes and issues:
+        pdf_bytes = annotate_pdf(pdf_bytes, issues)
+    problems = ([pdf_problem] if pdf_problem else []) + word_problems
+    return pdf_bytes, docx_bytes, problems
+
+
+# =============================================================================================
+# 10. The app
+# =============================================================================================
+st.set_page_config(page_title="Free IEEE Paper Formatter", page_icon="📄")
+st.title("Free IEEE Paper Formatter")
+st.write("Upload an unformatted paper with figures and get it back in IEEE conference format "
+         "as LaTeX, Word and PDF, built on the official IEEE conference templates.")
+missing_files = [p.name for p in (WORD_TEMPLATES["letter"], WORD_TEMPLATES["a4"], IEEETRAN_CLS, IEEETRAN_BST,
+                                  IEEE_ABRV_BIB) if not p.exists()]
+if missing_files:
+    st.warning("Setup: these files are missing from your GitHub repository (they must sit next to app.py, with "
+               "exactly these names): " + ", ".join(missing_files) + ". Upload them, then reboot the app.")
+if shutil.which("pdflatex") is None or not package_installed("algorithmic"):
+    st.warning("Setup: LaTeX on the server is missing or incomplete, so the PDF may fail. Check that packages.txt "
+               "in GitHub lists texlive-latex-base, texlive-latex-recommended, texlive-latex-extra, "
+               "texlive-fonts-recommended, texlive-science and texlive-publishers (one per line), then reboot the app.")
+uploaded = st.file_uploader("Upload your paper", type=["docx", "pdf"])
+c1, c2 = st.columns(2)
+paper_choice = c1.radio("Paper size", ["US Letter (IEEE default)", "A4"],
+                        help="Most IEEE conferences use US Letter. Choose A4 only if your conference asks for it.")
+speed = c2.radio("Speed", ["Fast (recommended)", "Best quality (slower)"],
+                 help="Fast uses Gemini's quickest models. Best quality uses larger models and takes longer.")
+paper = "a4" if paper_choice == "A4" else "letter"
+
+if uploaded and st.button("Format my paper", type="primary"):
+    data = uploaded.read()
+    fast = speed.startswith("Fast")
+    key = hashlib.sha256(data + speed.encode() + paper.encode()).hexdigest()
+    cache = st.session_state.setdefault("done", {})  # only this visitor's own papers, never shared
+    if key in cache:
+        st.session_state["out"] = cache[key]
+    else:
+        with st.status("Formatting your paper...", expanded=True) as status:
+            started = time.time()
+            clock = [started]
+
+            def took():
+                now = time.time()
+                spent, clock[0] = now - clock[0], now
+                return f"({spent:.0f} s)"
+
+            st.write("1/4 Reading the paper and its figures")
+            if uploaded.name.lower().endswith(".docx"):
+                text, images = read_docx(data)
+            else:
+                text, images = read_pdf(data)
+            images = [(b, e) for b, e in images if e in MIME]  # PNG and JPEG only
+            st.caption(f"Read {len(text.split()):,} words and {len(images)} figures {took()}")
+
+            st.write("2/4 Checking figure quality")
+            fixed, fig_notes = [], []
+            for i, (b, e) in enumerate(images):
+                nb, ne, note = enhance_figure(b, e, i + 1)
+                fixed.append((nb, ne))
+                if note:
+                    fig_notes.append(note)
+            images = fixed
+            names = [f"fig{i + 1}.{e}" for i, (b, e) in enumerate(images)]
+            prompt = PROMPT.replace("FIGLIST", ", ".join(names) or "none")
+            st.caption(f"Figures checked {took()}")
+
+            st.write("3/4 Formatting with Gemini (the longest step)")
+            live = st.empty()
+            contents = [prompt + text]
+            contents += [types.Part.from_bytes(data=small_copy(b), mime_type="image/jpeg") for b, e in images]
+            answer = ask_gemini(contents, lambda n: live.caption(f"Written so far: about {n // 5:,} words"), fast)
+            live.caption(f"Gemini finished {took()}")
+            latex, issues, bib = prepare_latex(answer, paper)
+
+            st.write("4/4 Making the PDF and Word files")
+            pdf_bytes, docx_bytes, problems = build_outputs(latex, names, images, issues, paper)
+            st.caption(f"Files made {took()}")
+            status.update(label=f"Formatting finished in {time.time() - started:.0f} seconds",
+                          state="complete", expanded=False)
+        cache[key] = (latex, pdf_bytes, docx_bytes, problems, fig_notes, issues, bib)
+        st.session_state["out"] = cache[key]
+
+if "out" in st.session_state:
+    latex, pdf_bytes, docx_bytes, problems, fig_notes, issues, bib = st.session_state["out"]
+    st.success("Done! Download your formatted paper below.")
+    col1, col2, col3 = st.columns(3)
+    col1.download_button("Download LaTeX (.tex)", latex.encode("utf-8"), file_name="ieee_paper.tex",
+                         mime="application/x-tex")
+    if docx_bytes:
+        col2.download_button("Download Word (.docx)", docx_bytes, file_name="ieee_paper.docx",
+                             mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+    else:
+        col2.warning("Word file could not be made for this paper.")
+    if pdf_bytes:
+        col3.download_button("Download PDF", pdf_bytes, file_name="ieee_paper.pdf", mime="application/pdf")
+    else:
+        col3.warning("PDF could not be made. Open the .tex file in Overleaf instead.")
+    if bib:
+        st.download_button("Download references (.bib)", bib.encode("utf-8"), file_name="refs.bib",
+                           mime="text/plain", help="The references as BibTeX entries, for use with IEEEtran.bst.")
+    st.caption("The PDF uses IEEE's own LaTeX class and the Word file uses IEEE's own Word template. "
+               "The .tex file needs the figure images (fig1.png, ...) next to it if you open it in Overleaf.")
+    if issues:
+        with st.expander(f"IEEE check: {len(issues)} item(s) to review", expanded=True):
+            st.caption("These are also comments in the Word and PDF files and % CHECK lines in the .tex file.")
+            for kind, num, text in issues:
+                st.warning(text)
+    else:
+        st.info("IEEE check passed: every figure, table, equation and reference is cited and numbered correctly.")
+    if fig_notes:
+        with st.expander("Figure quality", expanded=True):
+            for n in fig_notes:
+                st.text(n)
+    if problems:
+        with st.expander("Why some files could not be made", expanded=True):
+            for p in problems:
+                st.text(p)
+    with st.expander("Show the LaTeX code"):
+        st.code(latex, language="latex")
