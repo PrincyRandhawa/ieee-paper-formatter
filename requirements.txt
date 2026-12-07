@@ -1,0 +1,7 @@
+streamlit>=1.42
+Authlib>=1.3.2
+google-genai
+python-docx>=1.2
+pymupdf
+pypandoc_binary
+pillow

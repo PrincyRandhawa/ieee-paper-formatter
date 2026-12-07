@@ -2927,7 +2927,7 @@ def corrections_text(title, issues, gaps, cites_note=None):
     return "\n".join(lines)
 
 
-def report_html(title, filename, sections, asks, gaps):
+def report_html(title, filename, sections, asks, gaps, formatted_by="", when=""):
     """One printable page: what was changed, and what the author still has to do."""
     esc = html.escape
     h = ["<!doctype html><html><head><meta charset='utf-8'><title>Change report</title><style>"
@@ -2935,7 +2935,9 @@ def report_html(title, filename, sections, asks, gaps):
          "h1{font-size:20px;margin:0}h2{font-size:15px;margin:20px 0 6px;border-bottom:1px solid #ccd}"
          "li{margin:3px 0}.todo{background:#fff4d6;padding:6px 10px;border-radius:6px;margin:4px 0;list-style:none}"
          "small{color:#5b6675}@media print{body{margin:0}}</style></head><body>",
-         f"<h1>Change report</h1><small>{esc(title or filename)} &middot; source file: {esc(filename)}</small>"]
+         f"<h1>Change report</h1><small>{esc(title or filename)} &middot; source file: {esc(filename)}"
+         + (f" &middot; formatted by: {esc(formatted_by)}" if formatted_by else "")
+         + (f" &middot; {esc(when)}" if when else "") + "</small>"]
     for head, lines in sections:
         h.append(f"<h2>{esc(head)}</h2><ul>" + "".join(f"<li>{esc(l)}</li>" for l in lines) + "</ul>")
     h.append("<h2>Needs the author's attention</h2>")
@@ -3387,6 +3389,42 @@ if shutil.which("pdflatex") is None or not package_installed("algorithmic"):
                "in GitHub lists texlive-latex-base, texlive-latex-recommended, texlive-latex-extra, "
                "texlive-fonts-recommended, texlive-science and texlive-publishers (one per line), then reboot the app.")
 
+def login_configured():
+    """True when the app owner has added the [auth] block (Google sign-in) to the Streamlit secrets."""
+    try:
+        return hasattr(st, "login") and "auth" in st.secrets and bool(st.secrets["auth"].get("client_id"))
+    except Exception:
+        return False
+
+
+def signed_in_email():
+    """The e-mail Google verified for this visitor, or '' when sign-in is not set up / not finished."""
+    try:
+        if getattr(st.user, "is_logged_in", False):
+            return str(getattr(st.user, "email", "") or "").strip().lower()
+    except Exception:
+        pass
+    return ""
+
+
+USER_EMAIL = ""
+if login_configured():
+    if not getattr(st.user, "is_logged_in", False):
+        st.info("Please sign in with your Google account. The e-mail Google confirms is written into each change "
+                "report, so everyone can see who formatted a paper. Nothing else from your account is used.")
+        st.button("Log in with Google", on_click=st.login, type="primary")
+        st.stop()
+    USER_EMAIL = signed_in_email()
+    if not USER_EMAIL:
+        st.error("You are signed in, but Google did not share an e-mail address. Log out and sign in again, "
+                 "and allow the e-mail permission.")
+    top = st.columns([4, 1])
+    top[0].caption(f"Signed in as **{USER_EMAIL or 'unknown'}**")
+    top[1].button("Log out", on_click=st.logout)
+else:
+    st.caption("Sign-in is not switched on, so the e-mail of the person who formats a paper is not recorded. "
+               "(Owner: add the [auth] block to the app's Secrets to turn it on.)")
+
 MAX_PAPERS = 5
 uploaded_files = st.file_uploader("Upload your paper(s) - up to 5 at once", type=["docx", "pdf"],
                                   accept_multiple_files=True)
@@ -3553,7 +3591,8 @@ def review_files(out):
     sections = change_report(out.get("orig_text", ""), latex, out["bib"], issues, out["fig_notes"], out["sdg_added"],
                        out.get("wording"), out.get("keep_wording", False),
                        out.get("pages"), out.get("orig_pages"))
-    page = report_html(title, out.get("filename", ""), sections, issues, gaps)
+    page = report_html(title, out.get("filename", ""), sections, issues, gaps, out.get("formatted_by", ""),
+                       out.get("formatted_at", ""))
     return page, corrections_text(title, issues, gaps), sections
 
 
@@ -3704,13 +3743,14 @@ if uploaded_files and st.button(f"Format my paper{'s' if len(uploaded_files) > 1
     fast = speed.startswith("Fast")
     cache = st.session_state.setdefault("done", {})  # only this visitor's own papers, never shared
     used, results = set(), []
+    stamp = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
     total = len(uploaded_files)
     for n, up in enumerate(uploaded_files, 1):
         data = up.read()
         key = hashlib.sha256(data + speed.encode() + paper.encode() + str(keep_wording).encode()).hexdigest()
         if key in cache:
             results.append(dict(cache[key], stem=safe_stem(title_from_latex(cache[key]["latex"]) or up.name, used),
-                                filename=up.name))
+                                filename=up.name, formatted_by=USER_EMAIL, formatted_at=stamp))
             continue
         with st.status(f"Formatting paper {n} of {total}: {up.name}", expanded=True) as status:
             started = time.time()
@@ -3721,7 +3761,7 @@ if uploaded_files and st.button(f"Format my paper{'s' if len(uploaded_files) > 1
                 gc.collect()
                 cache[key] = out
                 results.append(dict(out, stem=safe_stem(title_from_latex(out["latex"]) or up.name, used),
-                                    filename=up.name))
+                                    filename=up.name, formatted_by=USER_EMAIL, formatted_at=stamp))
                 status.update(label=f"{up.name}: finished in {time.time() - started:.0f} seconds",
                               state="complete", expanded=False)
             except Exception as e:
@@ -3739,7 +3779,8 @@ if batch:
     if good:
         rows = [{"No.": i, "Paper": title_from_latex(r["latex"])[:90] or r["filename"],
                  "Pages (formatted)": r.get("pages") if r.get("pages") else "n/a",
-                 "Pages (your original)": r.get("orig_pages") if r.get("orig_pages") else "n/a (Word file)"}
+                 "Pages (your original)": r.get("orig_pages") if r.get("orig_pages") else "n/a (Word file)",
+                 **({"Formatted by": r.get("formatted_by") or "not recorded"} if login_configured() else {})}
                 for i, r in enumerate(good, 1)]
         st.markdown(f"**Papers formatted in this round: {len(good)}**")
         st.table(rows)
